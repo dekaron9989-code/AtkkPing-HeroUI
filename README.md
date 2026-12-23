@@ -2,7 +2,15 @@
 
 ATKKPING（原 `丢包测试.exe` / `AtkkPingβ6`）的界面重制版：保留全部 ICMP 丢包测试功能，使用 **React 18 + HeroUI + Framer Motion + Tailwind CSS** 重写界面，并通过 **C# WebView2 宿主** 打包为**单个 exe 文件**，无需安装任何运行时依赖文件（Windows 10/11 自带 WebView2）。
 
-![界面预览](docs/preview-v130.png)
+![界面预览](docs/preview-v132.png)
+
+## v1.3.2 更新内容（P1 修复）
+
+- **CSV 不再只有 ICMP 有数据**：TCP / HTTP(S) / 网段 / 批量模式改为逐条写入结果记录，导出 CSV 时统一带出；表头末尾新增 `mode` 列（`icmp` / `tcp` / `http` / `https` / `subnet` / `batch`），前 11 列顺序保持不变，旧脚本按列名读取不受影响。
+- **HTTP 读头不再逐字节**：原来 1 字节一次 `Read` + 每字节 `ToArray()` 是 O(n²)，现在 4KB 缓冲增量查找 `\r\n\r\n`，上限 32KB；TTFB 仍取首字节到达时刻。
+- **HTTP 超时与间隔解耦**：原来 `timeout = max(interval, 1500)`，间隔 50ms 时会把正常响应判成失败；现在默认 3000ms，夹在 700–15000ms。
+- **TCP / HTTP 错误按系统码分类**：不再用 `error.IndexOf("超时")` 匹配中文文案判断超时；`ConnectSocket` 增加 `kind` 输出（resolve / timeout / refused / unreachable / denied / other），行事件同时带 `category`，界面配色与统计不再依赖中文串。
+- **数据量上限统一**：固定模式 0–1472，随机/递增模式原来只允许 1–999，同一参数两套上限；范围模式统一到 1–1472（默认 1–1472）。
 
 ## v1.3.1 更新内容（P0 修复）
 

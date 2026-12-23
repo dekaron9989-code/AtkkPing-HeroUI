@@ -191,7 +191,7 @@ namespace AtkkPingHeroUI
             catch { return fallback; }
         }
 
-        public string Version() { return "1.3.1"; }
+        public string Version() { return "1.3.2"; }
         public void Minimize() { if (form != null) form.WindowState = FormWindowState.Minimized; }
         public void Close() { if (form != null) form.BeginInvoke(new Action(delegate { form.Close(); })); }
         public bool IsMaximized() { return form != null && form.WindowState == FormWindowState.Maximized; }
@@ -386,7 +386,7 @@ namespace AtkkPingHeroUI
                     return Json(new Dictionary<string, object> { { "ok", false }, { "canceled", true } });
 
                 var sb = new StringBuilder();
-                sb.AppendLine("time,seq,target,address,rtt_ms,ttl,bytes,size,status,category,message");
+                sb.AppendLine("time,seq,target,address,rtt_ms,ttl,bytes,size,status,category,message,mode");
                 foreach (var r in snapshot)
                 {
                     object t;
@@ -405,7 +405,8 @@ namespace AtkkPingHeroUI
                         Convert.ToString(r["size"]),
                         Convert.ToString(r["status"]),
                         CsvCell(Convert.ToString(r["category"])),
-                        CsvCell(Convert.ToString(r["message"]))
+                        CsvCell(Convert.ToString(r["message"])),
+                        CsvCell(r.ContainsKey("mode") ? Convert.ToString(r["mode"]) : "")
                     }));
                 }
                 File.WriteAllText(path, sb.ToString(), new UTF8Encoding(true));
@@ -547,9 +548,10 @@ namespace AtkkPingHeroUI
             string mode = GetStr(cfg, "dataSizeMode", "fixed");
             if (mode != "fixed")
             {
-                int from = GetInt(cfg, "rangeFrom", 0);
+                int from = GetInt(cfg, "rangeFrom", 1);
                 int to = GetInt(cfg, "rangeTo", 1472);
-                if (from < 1 || from > 999 || to < 1 || to > 999) return "Choose Data size between 1 and 999.";
+                /* 固定模式允许 0~1472，范围模式原来只允许 1~999，同一项参数两套上限；统一到 1472。 */
+                if (from < 1 || from > 1472 || to < 1 || to > 1472) return "Choose Data size between 1 and 1472.";
                 if (from >= to) return "The data range must be \"From size < To size\".";
                 int rep = GetInt(cfg, "repeatPerSize", 1);
                 if (rep < 1 || rep > 999999) return "Choose Number of ping between 1 and 999999.";
@@ -636,18 +638,20 @@ namespace AtkkPingHeroUI
             return null;
         }
 
-        private static Socket ConnectSocket(string host, int port, int timeout, string sourceIp, out string ip, out int ms, out string error)
+        /* kind 用固定枚举描述失败原因（resolve/timeout/refused/unreachable/denied/other），
+           调用方不再靠 error 里的中文子串猜“是不是超时”。 */
+        private static Socket ConnectSocket(string host, int port, int timeout, string sourceIp, out string ip, out int ms, out string error, out string kind)
         {
-            ip = ""; ms = 0; error = "";
+            ip = ""; ms = 0; error = ""; kind = "other";
             IPAddress addr = null;
             try
             {
                 foreach (var a in Dns.GetHostAddresses(host))
                     if (a.AddressFamily == AddressFamily.InterNetwork) { addr = a; break; }
-                if (addr == null) { error = "域名解析失败（无 IPv4 地址）"; return null; }
+                if (addr == null) { kind = "resolve"; error = "域名解析失败（无 IPv4 地址）"; return null; }
                 ip = addr.ToString();
             }
-            catch (Exception ex) { error = "域名解析失败: " + ex.Message; return null; }
+            catch (Exception ex) { kind = "resolve"; error = "域名解析失败: " + ex.Message; return null; }
 
             Socket sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
             try
@@ -662,18 +666,75 @@ namespace AtkkPingHeroUI
                 ms = (int)Math.Min(int.MaxValue, sw.ElapsedMilliseconds);
                 if (!done || !sock.Connected)
                 {
-                    error = task.IsCanceled || task.IsFaulted ? "连接被拒绝或超时" : "连接超时";
+                    SocketException se = null;
+                    if (task.Exception != null) se = task.Exception.GetBaseException() as SocketException;
+                    kind = KindOf(se, done);
+                    error = TextOf(se, done, timeout);
                     try { sock.Close(); } catch { }
-                    sock = null;
                     return null;
                 }
                 return sock;
             }
             catch (Exception ex)
             {
-                error = ex.Message;
+                var se = ex as SocketException;
+                kind = KindOf(se, true);
+                error = se != null ? TextOf(se, true, timeout) : ex.Message;
                 try { sock.Close(); } catch { }
                 return null;
+            }
+        }
+
+        private static string KindOf(SocketException se, bool done)
+        {
+            if (se == null) return done ? "other" : "timeout";
+            switch (se.SocketErrorCode)
+            {
+                case SocketError.ConnectionRefused: return "refused";
+                case SocketError.ConnectionReset: return "refused";
+                case SocketError.TimedOut: return "timeout";
+                case SocketError.WouldBlock: return "timeout";
+                case SocketError.HostUnreachable: return "unreachable";
+                case SocketError.NetworkUnreachable: return "unreachable";
+                case SocketError.NetworkDown: return "unreachable";
+                case SocketError.HostNotFound: return "resolve";
+                case SocketError.NoData: return "resolve";
+                case SocketError.AccessDenied: return "denied";
+                default: return "other";
+            }
+        }
+
+        private static string TextOf(SocketException se, bool done, int timeout)
+        {
+            if (se == null) return done ? "连接未建立" : "连接超时（" + timeout + "ms）";
+            switch (se.SocketErrorCode)
+            {
+                case SocketError.ConnectionRefused: return "连接被拒绝（端口未监听或已被防火墙拒绝）";
+                case SocketError.ConnectionReset: return "连接被重置（对端拒绝）";
+                case SocketError.TimedOut: return "连接超时（" + timeout + "ms）";
+                case SocketError.WouldBlock: return "连接超时（" + timeout + "ms）";
+                case SocketError.HostUnreachable: return "目标主机不可达";
+                case SocketError.NetworkUnreachable: return "目标网络不可达";
+                case SocketError.NetworkDown: return "目标网络已断开（无路由）";
+                case SocketError.HostNotFound: return "域名解析失败（主机不存在）";
+                case SocketError.NoData: return "域名解析失败（无返回数据）";
+                case SocketError.AccessDenied: return "拒绝访问（本机防火墙或安全策略拦截）";
+                default: return "连接失败：" + se.SocketErrorCode;
+            }
+        }
+
+        /* 统一写入一条结果记录：CSV 不再只有 ICMP 模式有内容。 */
+        private void AddRecord(string mode, int seq, string host, string address, int? rtt, int ttl, int bytes, int? size, uint status, string category, string message)
+        {
+            lock (recordsLock)
+            {
+                records.Add(new Dictionary<string, object>
+                {
+                    { "time", DateTime.Now }, { "seq", seq }, { "host", host == null ? "" : host }, { "address", address == null ? "" : address },
+                    { "rtt", rtt }, { "ttl", ttl }, { "bytes", bytes }, { "size", size },
+                    { "status", status }, { "category", category == null ? "" : category }, { "message", message == null ? "" : message }, { "mode", mode }
+                });
+                if (records.Count > RecordCap) records.RemoveRange(0, records.Count - RecordCap);
             }
         }
 
@@ -716,8 +777,8 @@ namespace AtkkPingHeroUI
                 {
                     seq++;
                     var sw = Stopwatch.StartNew();
-                    string ip, error; int ms;
-                    var sock = ConnectSocket(host, port, timeout, sourceIp, out ip, out ms, out error);
+                    string ip, error, kind; int ms;
+                    var sock = ConnectSocket(host, port, timeout, sourceIp, out ip, out ms, out error, out kind);
                     sent++;
                     bool ok = sock != null;
                     string level, line;
@@ -733,12 +794,13 @@ namespace AtkkPingHeroUI
                     }
                     else
                     {
-                        bool to = error.IndexOf("超时") >= 0;
+                        bool to = kind == "timeout";
                         if (to) timeouts++; else errors++;
                         level = to ? "timeout" : "error";
                         line = string.Format("#{0} TCP 连接失败 {1}:{2} — {3} ({4}ms)", seq, host, port, error, Math.Min(timeout, (int)sw.ElapsedMilliseconds));
                     }
-                    Emit("line", new Dictionary<string, object> { { "line", line }, { "level", level }, { "seq", seq }, { "rtt", ok ? (object)ms : null }, { "size", null }, { "tooLate", false } });
+                    Emit("line", new Dictionary<string, object> { { "line", line }, { "level", level }, { "category", ok ? "ok" : kind }, { "seq", seq }, { "rtt", ok ? (object)ms : null }, { "size", null }, { "tooLate", false } });
+                    AddRecord("tcp", seq, host, ip, ok ? (int?)ms : null, 0, 0, null, 0u, ok ? "ok" : kind, ok ? "Connected" : error);
                     EmitProbeStats(sent, received, timeouts, errors, min, max, sum, startedAt, "--");
                     if (!stopRequested)
                     {
@@ -767,8 +829,8 @@ namespace AtkkPingHeroUI
             if (string.IsNullOrEmpty(path)) path = "/";
             if (!path.StartsWith("/")) path = "/" + path;
             int interval = GetInt(cfg, "interval", 1000);
-            int timeout = GetInt(cfg, "timeout", Math.Max(interval, 1500));
-            if (timeout < 300) timeout = 300;
+            /* 超时与间隔解耦：默认 3000ms，夹在 700~15000ms。间隔设 50ms 也不会再判 50ms 超时。 */
+            int timeout = Math.Max(700, Math.Min(15000, GetInt(cfg, "timeout", 3000)));
             bool forever = GetBool(cfg, "forever", false);
             int maxCount = forever ? int.MaxValue : Math.Max(1, GetInt(cfg, "count", 4));
             string sourceIp = GetStr(cfg, "sourceIp", "");
@@ -783,14 +845,16 @@ namespace AtkkPingHeroUI
                 while (!stopRequested && seq < maxCount)
                 {
                     seq++;
-                    string ip, error; int tcpMs;
-                    Socket sock = ConnectSocket(host, port, timeout, sourceIp, out ip, out tcpMs, out error);
+                    string ip, error, kind; int tcpMs;
+                    Socket sock = ConnectSocket(host, port, timeout, sourceIp, out ip, out tcpMs, out error, out kind);
             int tlsMs = 0, ttfbMs = 0, totalMs = tcpMs, code = 0;
             string statusText = "";
                     if (sock == null)
                     {
-                        Emit("line", new Dictionary<string, object> { { "line", string.Format("#{0} {1} 连接失败 {2}:{3} — {4}", seq, scheme.ToUpperInvariant(), host, port, error) }, { "level", "timeout" }, { "seq", seq }, { "rtt", null }, { "size", null }, { "tooLate", false } });
-                        timeouts++;
+                        bool connTimeout = kind == "timeout";
+                        if (connTimeout) timeouts++; else errors++;
+                        Emit("line", new Dictionary<string, object> { { "line", string.Format("#{0} {1} 连接失败 {2}:{3} — {4}", seq, scheme.ToUpperInvariant(), host, port, error) }, { "level", connTimeout ? "timeout" : "error" }, { "category", kind }, { "seq", seq }, { "rtt", null }, { "size", null }, { "tooLate", false } });
+                        AddRecord(scheme, seq, host, ip, null, 0, 0, null, 0u, kind, error);
                     }
                     else
                     {
@@ -812,29 +876,34 @@ namespace AtkkPingHeroUI
                                 stream = ssl;
                             }
                             string hostHeader = port == (https ? 443 : 80) ? host : host + ":" + port;
-                            string req = "GET " + path + " HTTP/1.1\r\nHost: " + hostHeader + "\r\nUser-Agent: AtkkPing-HeroUI/1.1\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+                            string req = "GET " + path + " HTTP/1.1\r\nHost: " + hostHeader + "\r\nUser-Agent: AtkkPing-HeroUI/1.3.2\r\nAccept: */*\r\nConnection: close\r\n\r\n";
                             byte[] reqBytes = Encoding.ASCII.GetBytes(req);
                             var swReq = Stopwatch.StartNew();
                             stream.Write(reqBytes, 0, reqBytes.Length);
                             stream.Flush();
-                            var sb = new MemoryStream();
-                            byte[] one = new byte[1];
+                            /* 4KB 一块读，只在新增字节里找 \r\n\r\n。原来是 1 字节一次 Read，且每读 1 字节 ToArray() 一次，
+                               头部长时是 O(n^2)；慢速或不回包头的服务器上会把整轮探测拖成超时。 */
+                            byte[] chunk = new byte[4096];
+                            var headBytes = new List<byte>(8192);
                             bool first = true;
-                            while (sb.Length < 16384)
+                            int scanned = 0;
+                            while (headBytes.Count < 32768)
                             {
-                                int n = stream.Read(one, 0, 1);
+                                int n = stream.Read(chunk, 0, chunk.Length);
                                 if (n <= 0) break;
                                 if (first) { ttfbMs = (int)swReq.ElapsedMilliseconds; first = false; }
-                                sb.WriteByte(one[0]);
-                                if (sb.Length >= 4)
+                                for (int bi = 0; bi < n; bi++) headBytes.Add(chunk[bi]);
+                                int totalRead = headBytes.Count;
+                                bool headEnd = false;
+                                for (int bi = Math.Max(0, scanned - 3); bi + 3 < totalRead; bi++)
                                 {
-                                    var arr = sb.ToArray();
-                                    int len = arr.Length;
-                                    if (arr[len - 4] == 13 && arr[len - 3] == 10 && arr[len - 2] == 13 && arr[len - 1] == 10) break;
+                                    if (headBytes[bi] == 13 && headBytes[bi + 1] == 10 && headBytes[bi + 2] == 13 && headBytes[bi + 3] == 10) { headEnd = true; break; }
                                 }
+                                scanned = totalRead;
+                                if (headEnd) break;
                             }
                             totalMs = (int)swReq.ElapsedMilliseconds + tcpMs + tlsMs;
-                            string head = Encoding.ASCII.GetString(sb.ToArray());
+                            string head = Encoding.ASCII.GetString(headBytes.ToArray());
                             string firstLine = head.Split('\n')[0].Trim();
                             statusText = firstLine;
                             var parts = firstLine.Split(' ');
@@ -849,12 +918,14 @@ namespace AtkkPingHeroUI
                                 seq, scheme.ToUpperInvariant(), scheme, host, (port == (https ? 443 : 80) ? "" : ":" + port), path, statusText, tcpMs,
                                 https ? string.Format(" | TLS {0}ms", tlsMs) : "", ttfbMs, totalMs,
                                 string.IsNullOrEmpty(sourceIp) ? "" : " | 源IP " + sourceIp);
-                            Emit("line", new Dictionary<string, object> { { "line", line }, { "level", "reply" }, { "seq", seq }, { "rtt", totalMs }, { "size", null }, { "tooLate", false } });
+                            Emit("line", new Dictionary<string, object> { { "line", line }, { "level", "reply" }, { "category", "ok" }, { "seq", seq }, { "rtt", totalMs }, { "size", null }, { "tooLate", false } });
+                            AddRecord(scheme, seq, host, ip, totalMs, 0, headBytes.Count, null, (uint)code, "ok", statusText);
                         }
                         catch (Exception ex)
                         {
                             errors++;
-                            Emit("line", new Dictionary<string, object> { { "line", string.Format("#{0} {1} 探测失败 {2}:{3}{4} — {5}", seq, scheme.ToUpperInvariant(), host, port, path, ex.Message) }, { "level", "error" }, { "seq", seq }, { "rtt", null }, { "size", null }, { "tooLate", false } });
+                            Emit("line", new Dictionary<string, object> { { "line", string.Format("#{0} {1} 探测失败 {2}:{3}{4} — {5}", seq, scheme.ToUpperInvariant(), host, port, path, ex.Message) }, { "level", "error" }, { "category", "other" }, { "seq", seq }, { "rtt", null }, { "size", null }, { "tooLate", false } });
+                            AddRecord(scheme, seq, host, ip, null, 0, 0, null, 0u, "other", ex.Message);
                         }
                         finally
                         {
@@ -984,6 +1055,13 @@ namespace AtkkPingHeroUI
                         catch { }
                         var cell = new Dictionary<string, object> { { "ip", ip }, { "octet", i }, { "ok", ok }, { "rtt", ok ? (object)(int)rtt : null } };
                         lock (roundLock) { roundResults.Add(cell); }
+                        if (!ok)
+                        {
+                            string scat, stxt;
+                            Classify(false, status == 11010u, false, false, status, error, out scat, out stxt);
+                            AddRecord("subnet", i, ip, address, null, rtl, rbytes, 32, status, scat, stxt);
+                        }
+                        else AddRecord("subnet", i, ip, address, (int?)rtt, rtl, rbytes, 32, 0u, "ok", "Reply");
                     });
                     roundResults.Sort(delegate(Dictionary<string, object> a, Dictionary<string, object> b) { return ((int)a["octet"]).CompareTo((int)b["octet"]); });
                     Emit("subnetBatch", new Dictionary<string, object> { { "cells", roundResults } });
@@ -1067,6 +1145,9 @@ namespace AtkkPingHeroUI
                             { "avg", received > 0 ? (object)((double)st["sum"] / received) : null }, { "last", st["last"] }
                         });
                         if (states.Count > 1) Thread.Sleep(15);
+                        string bcat, btxt;
+                        Classify(ok, timedOut, false, false, status, error, out bcat, out btxt);
+                        AddRecord("batch", round, host, address, ok ? (int?)rtt : null, rtl, rbytes, size, status, bcat, btxt);
                     }
                     if (!forever && round >= maxCount) break;
                     if (!stopRequested)
@@ -1421,6 +1502,7 @@ namespace AtkkPingHeroUI
             };
             Action<Dictionary<string, object>> addRecord = delegate(Dictionary<string, object> rec)
             {
+                if (!rec.ContainsKey("mode")) rec["mode"] = "icmp";
                 lock (recordsLock)
                 {
                     records.Add(rec);

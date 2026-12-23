@@ -289,7 +289,7 @@ export default function App() {
   const [filter, setFilter] = useState<'all' | 'reply' | 'timeout' | 'error'>('all');
   const [modal, setModal] = useState<null | 'dataSize' | 'pingLog' | 'notice' | 'about' | 'permission'>(null);
   const [localIp, setLocalIp] = useState('127.0.0.1');
-  const [version, setVersion] = useState('1.3.1');
+  const [version, setVersion] = useState('1.3.2');
   const [logPath, setLogPath] = useState('');
   const [ripple, setRipple] = useState<{ x: number; y: number; key: number } | null>(null);
   const [isAdmin, setIsAdmin] = useState<boolean | null>(null);
@@ -1058,7 +1058,7 @@ export default function App() {
               </div>
             </div>
             <Divider className="bg-slate-100" />
-            <p>v1.3.1 · 超时与间隔解耦 / 导出不再卡界面 / 高 DPI 适配 / 日志目录固定 / 事件合并渲染</p>
+            <p>v1.3.2 · 非 ICMP 模式可导 CSV / HTTP 读头不再逐字节 / TCP 错误按系统码分类 / 数据量上限统一</p>
             <p>Copyright (C) 2000 by Tomoyoshi Tsuchiya<br />Allied Telesis, K.K. Systems Engineerings</p>
             <p>汉化：偃月青龙　Windows2000b@163.com</p>
           </ModalBody>
