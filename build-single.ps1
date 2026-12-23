@@ -25,32 +25,34 @@ try {
   $appExe = Join-Path $out 'AtkkPingApp.exe'
   $manifest = Join-Path $root 'host\app.manifest'
   if (-not (Test-Path $manifest)) { throw "DPI manifest not found: $manifest" }
-  & $csc /nologo /target:winexe /platform:x64 /optimize+ "/win32icon:`"$(Join-Path $root 'assets\icon.ico')`"" "/win32manifest:`"$manifest`"" "/out:`"$appExe`"" `
-    "/r:`"$(Join-Path $framework 'System.dll')`"" `
-    "/r:`"$(Join-Path $framework 'System.Core.dll')`"" `
-    "/r:`"$(Join-Path $framework 'System.Drawing.dll')`"" `
-    "/r:`"$(Join-Path $framework 'System.Windows.Forms.dll')`"" `
-    "/r:`"$(Join-Path $framework 'System.Web.Extensions.dll')`"" `
-    "/r:`"$(Join-Path $lib 'Microsoft.Web.WebView2.Core.dll')`"" `
-    "/r:`"$(Join-Path $lib 'Microsoft.Web.WebView2.WinForms.dll')`"" `
+  # 参数不再手工包引号：PowerShell 7 会把转义引号原样传给 csc 并报 CS2021，
+  # 交给 PowerShell 自己按需加引号后，PS 5.1 / 7 都能正确编译含空格的路径。
+  & $csc /nologo /target:winexe /platform:x64 /optimize+ "/win32icon:$(Join-Path $root 'assets\icon.ico')" "/win32manifest:$manifest" "/out:$appExe" `
+    "/r:$(Join-Path $framework 'System.dll')" `
+    "/r:$(Join-Path $framework 'System.Core.dll')" `
+    "/r:$(Join-Path $framework 'System.Drawing.dll')" `
+    "/r:$(Join-Path $framework 'System.Windows.Forms.dll')" `
+    "/r:$(Join-Path $framework 'System.Web.Extensions.dll')" `
+    "/r:$(Join-Path $lib 'Microsoft.Web.WebView2.Core.dll')" `
+    "/r:$(Join-Path $lib 'Microsoft.Web.WebView2.WinForms.dll')" `
     (Join-Path $root 'host\Program.cs')
   if ($LASTEXITCODE -ne 0) { throw 'Host compile failed' }
 
   Write-Host '[3/3] Packing single-file exe...' -ForegroundColor Cyan
   $resources = New-Object System.Collections.Generic.List[string]
-  $resources.Add("/resource:`"$appExe`",`"res/app.dll`"")
-  $resources.Add("/resource:`"$(Join-Path $lib 'Microsoft.Web.WebView2.Core.dll')`",`"res/Microsoft.Web.WebView2.Core.dll`"")
-  $resources.Add("/resource:`"$(Join-Path $lib 'Microsoft.Web.WebView2.WinForms.dll')`",`"res/Microsoft.Web.WebView2.WinForms.dll`"")
-  $resources.Add("/resource:`"$(Join-Path $lib 'WebView2Loader.dll')`",`"res/WebView2Loader.dll`"")
-  $resources.Add("/resource:`"$(Join-Path $root 'helper\icmp.ps1')`",`"res/helper/icmp.ps1`"")
-  $resources.Add("/resource:`"$(Join-Path $root 'assets\icon.ico')`",`"res/app.ico`"")
+  $resources.Add("/resource:$appExe,res/app.dll")
+  $resources.Add("/resource:$(Join-Path $lib 'Microsoft.Web.WebView2.Core.dll'),res/Microsoft.Web.WebView2.Core.dll")
+  $resources.Add("/resource:$(Join-Path $lib 'Microsoft.Web.WebView2.WinForms.dll'),res/Microsoft.Web.WebView2.WinForms.dll")
+  $resources.Add("/resource:$(Join-Path $lib 'WebView2Loader.dll'),res/WebView2Loader.dll")
+  $resources.Add("/resource:$(Join-Path $root 'helper\icmp.ps1'),res/helper/icmp.ps1")
+  $resources.Add("/resource:$(Join-Path $root 'assets\icon.ico'),res/app.ico")
   Get-ChildItem -Recurse -File (Join-Path $root 'wwwroot') | ForEach-Object {
     $rel = $_.FullName.Substring((Join-Path $root 'wwwroot').Length + 1).Replace('\', '/')
-    $resources.Add("/resource:`"$($_.FullName)`",`"res/wwwroot/$rel`"")
+    $resources.Add("/resource:$($_.FullName),res/wwwroot/$rel")
   }
 
   $singleExe = Join-Path $out 'AtkkPing-HeroUI.exe'
-  $bsArgs = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', "/out:`"$singleExe`"", "/win32icon:`"$(Join-Path $root 'assets\icon.ico')`"", "/win32manifest:`"$manifest`"")
+  $bsArgs = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', "/out:$singleExe", "/win32icon:$(Join-Path $root 'assets\icon.ico')", "/win32manifest:$manifest")
   $bsArgs += $resources
   $bsArgs += (Join-Path $root 'single\Bootstrap.cs')
   & $csc @bsArgs
