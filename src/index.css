@@ -260,18 +260,19 @@ html, body, #root {
   font-variant-numeric: tabular-nums;
 }
 
-/* ============ 动效策略 ============
-   不再全局封杀 animation / transition：那会把卡片流光、按钮 ripple、HeroUI 的
-   Modal/Popover 过渡和 Spinner 旋转一起杀掉（加载图标会“冻住”）。
-   只在系统要求减少动态效果时降级，装饰层单独做合成隔离，避免整页重排。 */
-@media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
-    animation-duration: 0.001ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.001ms !important;
-    scroll-behavior: auto !important;
-  }
+/* ============ 动效策略（v1.3.3：界面不带任何动画） ============
+   统一封杀 animation / transition / 平滑滚动：卡片流光、按钮 ripple、
+   HeroUI 弹窗过渡、Spinner 旋转、悬停位移全部变成静态。
+   hover 的边框与配色变化仍然生效，只是瞬间切换、不再补间。 */
+*, *::before, *::after {
+  animation: none !important;
+  animation-duration: 0s !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
 }
+
+/* 卡片右上角那道流光只在 hover 时淡入，动画关掉后会变成一块死白，直接不要 */
+.glass-card::after { display: none !important; }
 
 /* 背景装饰层：脱离命中测试与逐帧重排 */
 .spotlight,

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
+import { AnimatePresence, motion } from './motion';
 import {
   Button, Checkbox, Chip, Divider, Dropdown, DropdownItem, DropdownMenu,
   DropdownTrigger, Input, Modal, ModalBody, ModalContent, ModalFooter, ModalHeader,
@@ -289,9 +289,8 @@ export default function App() {
   const [filter, setFilter] = useState<'all' | 'reply' | 'timeout' | 'error'>('all');
   const [modal, setModal] = useState<null | 'dataSize' | 'pingLog' | 'notice' | 'about' | 'permission'>(null);
   const [localIp, setLocalIp] = useState('127.0.0.1');
-  const [version, setVersion] = useState('1.3.2');
+  const [version, setVersion] = useState('1.3.3');
   const [logPath, setLogPath] = useState('');
-  const [ripple, setRipple] = useState<{ x: number; y: number; key: number } | null>(null);
   const [isAdmin, setIsAdmin] = useState<boolean | null>(null);
   const [permissionMsg, setPermissionMsg] = useState('');
   const [maximized, setMaximized] = useState(false);
@@ -370,7 +369,7 @@ export default function App() {
     const el = consoleRef.current;
     if (!el) return;
     const id = requestAnimationFrame(() => {
-      el.scrollTo({ top: el.scrollHeight, behavior: status === 'running' ? 'auto' : 'smooth' });
+      el.scrollTo({ top: el.scrollHeight, behavior: 'auto' });
     });
     return () => cancelAnimationFrame(id);
   }, [lines, status, filter]);
@@ -428,15 +427,6 @@ export default function App() {
   const handleReset = () => {
     setConfig({ ...DEFAULT_CONFIG, ui: { ...DEFAULT_CONFIG.ui } });
     addToast({ title: '已恢复默认设置', color: 'success', timeout: 1800 });
-  };
-  const handleRipple = (e: React.MouseEvent<HTMLButtonElement>) => {
-    const r = e.currentTarget.getBoundingClientRect();
-    e.currentTarget.style.setProperty('--rx', `${e.clientX - r.left}px`);
-    e.currentTarget.style.setProperty('--ry', `${e.clientY - r.top}px`);
-  };
-  const handleMouseMove = (e: React.MouseEvent) => {
-    document.documentElement.style.setProperty('--mx', `${e.clientX}px`);
-    document.documentElement.style.setProperty('--my', `${e.clientY}px`);
   };
 
   const visibleLines = useMemo(() => {
@@ -566,11 +556,7 @@ export default function App() {
   ];
 
   return (
-    <div className="app-shell" onMouseMove={handleMouseMove}>
-      <div className="aurora-blob animate-blob-drift" style={{ width: 280, height: 280, left: -80, top: -120, background: 'radial-gradient(circle, #93c5fd, transparent 68%)' }} />
-      <div className="aurora-blob animate-blob-drift" style={{ width: 300, height: 300, right: -90, top: -140, background: 'radial-gradient(circle, #ddd6fe, transparent 70%)', animationDelay: '-7s' }} />
-      <div className="aurora-blob animate-blob-drift" style={{ width: 260, height: 260, left: '38%', bottom: -170, background: 'radial-gradient(circle, #a5f3fc, transparent 70%)', animationDelay: '-12s' }} />
-      <div className="spotlight" />
+    <div className="app-shell">
 
       {/* ============ Title bar ============ */}
       <div className="titlebar" onMouseDown={startDrag}>
@@ -650,16 +636,7 @@ export default function App() {
                 }}
               />
               <motion.div whileHover={{ scale: 1.02 }} className={`action-stage mt-[22px] h-9 w-[96px] shrink-0 ${status === 'running' ? 'stop-mode' : ''}`}>
-                <button className={`action-btn text-[13.5px] ${status === 'running' ? 'stop-mode' : ''}`} onClick={(e) => { handleRipple(e); status === 'running' ? handleStop() : handleStart(); }}>
-                  <AnimatePresence>
-                    {ripple && (
-                      <motion.span key={ripple.key} className="pointer-events-none absolute rounded-full bg-white/40"
-                        style={{ left: ripple.x, top: ripple.y }}
-                        initial={{ width: 0, height: 0, opacity: 0.7, x: 0, y: 0 }}
-                        animate={{ width: 240, height: 240, opacity: 0, x: -120, y: -120 }}
-                        exit={{ opacity: 0 }} transition={{ duration: 0.55, ease: 'easeOut' }} />
-                    )}
-                  </AnimatePresence>
+                <button className={`action-btn text-[13.5px] ${status === 'running' ? 'stop-mode' : ''}`} onClick={() => { status === 'running' ? handleStop() : handleStart(); }}>
                   <AnimatePresence mode="wait" initial={false}>
                     {status === 'running' ? (
                       <motion.span key="stop" className="flex items-center gap-1.5" initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }}>
@@ -718,7 +695,9 @@ export default function App() {
                 <Chk checked={config.ignoreInterval} onChange={(v) => patch({ ignoreInterval: v })}>最快 Ping</Chk>
                 <Chk checked={config.forever} onChange={(v) => patch({ forever: v })}>永远 Ping</Chk>
                 <Chk checked={config.logEnabled} onChange={(v) => patch({ logEnabled: v })}>Ping 日志</Chk>
-                <Chk checked={config.df} onChange={(v) => patch({ df: v })}>DF 不分段</Chk>
+                <span title="Don't Fragment：禁止路由器把数据包分片。数据包大于路径 MTU 时会被直接丢弃并返回「数据包过大」，配合增大数据量可探测路径 MTU。">
+                  <Chk checked={config.df} onChange={(v) => patch({ df: v })}>DF 不分片</Chk>
+                </span>
               </div>
               <div className="flex items-center gap-2">
                 <span className="w-[30px] shrink-0 text-[12px] text-slate-500">TTL</span>
@@ -1058,7 +1037,7 @@ export default function App() {
               </div>
             </div>
             <Divider className="bg-slate-100" />
-            <p>v1.3.2 · 非 ICMP 模式可导 CSV / HTTP 读头不再逐字节 / TCP 错误按系统码分类 / 数据量上限统一</p>
+            <p>v1.3.3 · 路由追踪改原生 ICMP 逐跳 / 每跳平均·最好·最差与累计丢包 / 全站关闭动画</p>
             <p>Copyright (C) 2000 by Tomoyoshi Tsuchiya<br />Allied Telesis, K.K. Systems Engineerings</p>
             <p>汉化：偃月青龙　Windows2000b@163.com</p>
           </ModalBody>

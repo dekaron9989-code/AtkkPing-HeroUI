@@ -1,5 +1,4 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { motion } from 'framer-motion';
 import { Button, Chip, Input, addToast } from '@heroui/react';
 import {
   Activity, AlertTriangle, CheckCircle2, Copy, Database, Download, FileText, FolderOpen,
@@ -296,28 +295,44 @@ export function HttpPanel({ ifaces }: { ifaces: Iface[] }) {
   );
 }
 
-/* ======================= MTR ======================= */
-type Hop = { hop: number; address: string; last: number | null; sum: number; recv: number; sent: number; reached: boolean };
+/* ======================= 路由追踪（原生 ICMP 逐跳） ======================= */
+type Hop = {
+  hop: number; address: string;
+  last: number | null; avg: number | null; best: number | null; worst: number | null;
+  loss: number; sent: number; recv: number; reached: boolean;
+};
 export function MtrPanel() {
   const [host, setHost] = useState('223.5.5.5');
-  const [maxHops, setMaxHops] = useState(20);
+  const [maxHops, setMaxHops] = useState(30);
   const [timeout, setTimeout_] = useState(1000);
   const [interval, setInterval_] = useState(1000);
+  const [probes, setProbes] = useState(1);
   const [running, setRunning] = useState(false);
   const [cycle, setCycle] = useState(0);
+  const [target, setTarget] = useState('');
   const [hops, setHops] = useState<Record<number, Hop>>({});
   const [errorMsg, setErrorMsg] = useState('');
   useEffect(() => {
     const off = atkk.onEvent((ev) => {
       if (ev.type === 'status') { setRunning(ev.status === 'running'); if (ev.status === 'running') setErrorMsg(''); }
-      else if (ev.type === 'mtrError') setErrorMsg(String(ev.message || 'tracert 执行失败'));
+      else if (ev.type === 'mtrError') setErrorMsg(String(ev.message || '路由追踪失败'));
+      else if (ev.type === 'mtrTarget') setTarget(String(ev.ip || ''));
       else if (ev.type === 'mtrCycle') setCycle(ev.cycle);
       else if (ev.type === 'mtr') {
         setHops((prev) => {
-          const old = prev[ev.hop] || { hop: ev.hop, address: '', last: null, sum: 0, recv: 0, sent: 0, reached: false };
-          const n = { ...old, sent: old.sent + 1, last: typeof ev.rtt === 'number' ? ev.rtt : old.last, reached: !!ev.reached };
-          if (ev.address) n.address = ev.address;
-          if (typeof ev.rtt === 'number') { n.recv += 1; n.sum += ev.rtt; }
+          const old = prev[ev.hop];
+          const n: Hop = {
+            hop: ev.hop,
+            address: ev.address || old?.address || '',
+            last: typeof ev.last === 'number' ? ev.last : null,
+            avg: typeof ev.avg === 'number' ? ev.avg : null,
+            best: typeof ev.best === 'number' ? ev.best : null,
+            worst: typeof ev.worst === 'number' ? ev.worst : null,
+            loss: typeof ev.loss === 'number' ? ev.loss : 0,
+            sent: typeof ev.sent === 'number' ? ev.sent : 0,
+            recv: typeof ev.recv === 'number' ? ev.recv : 0,
+            reached: !!ev.reached,
+          };
           return { ...prev, [ev.hop]: n };
         });
       }
@@ -325,49 +340,85 @@ export function MtrPanel() {
     return () => { off(); };
   }, []);
   const go = async () => {
-    setHops({}); setCycle(0); setErrorMsg('');
-    const r = await atkk.start({ mode: 'mtr', host: host.trim(), maxHops, timeout, interval });
+    setHops({}); setCycle(0); setErrorMsg(''); setTarget('');
+    const r = await atkk.start({ mode: 'mtr', host: host.trim(), maxHops, timeout, interval, probesPerHop: probes });
     if (r && !r.ok) addToast({ title: '无法开始', description: r.error, color: 'danger', timeout: 4000 });
   };
   const stop = async () => { await atkk.stop(); };
   const list = Object.values(hops).sort((a, b) => a.hop - b.hop);
+  const reached = list.find((h) => h.reached);
   const maxRtt = Math.max(50, ...list.map((h) => h.last || 0));
   return (
     <div className="flex h-[calc(100vh-48px)] min-h-0 gap-3 p-3">
-      <aside className={`${cardCls} flex w-[320px] shrink-0 flex-col gap-3 p-4`}>
-        <div className="section-caption"><Route size={14} /> Tracert 路由追踪</div>
+      <aside className={`${cardCls} flex w-[330px] shrink-0 flex-col gap-3 overflow-y-auto p-4`}>
+        <div className="section-caption"><Route size={14} /> 路由追踪（逐跳 ICMP）</div>
         <div><Label>目标主机</Label><Input size="sm" value={host} onValueChange={setHost} placeholder="IP 或域名" startContent={<Route size={15} className="text-blue-500" />} classNames={{ inputWrapper: `${inputCls.inputWrapper} h-9 min-h-9 !px-3`, input: 'font-mono !text-[13px] !text-slate-800' }} /></div>
         <div className="grid grid-cols-2 gap-3">
           <div><Label>最大跳数</Label><Num value={maxHops} onChange={setMaxHops} min={1} max={64} w="w-full" /></div>
-          <div><Label>每跳超时</Label><Num value={timeout} onChange={setTimeout_} min={200} max={10000} w="w-full" suffix="ms" /></div>
+          <div><Label>每跳探测</Label><Num value={probes} onChange={setProbes} min={1} max={5} w="w-full" suffix="次" /></div>
+          <div><Label>每跳超时</Label><Num value={timeout} onChange={setTimeout_} min={200} max={5000} w="w-full" suffix="ms" /></div>
           <div><Label>轮询间隔</Label><Num value={interval} onChange={setInterval_} min={200} max={60000} w="w-full" suffix="ms" /></div>
-          <div><Label>已完成轮次</Label><div className="flex h-8 items-center rounded-lg bg-slate-50 px-3 font-mono text-[13px] font-bold text-blue-600">{cycle}</div></div>
         </div>
         <ProbeAction running={running} onStart={go} onStop={stop} />
-        <div className="rounded-xl border border-amber-200/70 bg-amber-50/60 px-3 py-2 text-[11px] leading-relaxed text-amber-800/80">调用系统 tracert 逐跳路由追踪并按轮次持续执行，统计各跳延迟与丢包，快速定位链路中断或高延迟节点。</div>
-        <div className="mt-auto space-y-1.5 text-[11px] text-slate-500">
-          {list.slice(0, 6).map((h, i) => <div key={h.hop} className="flex items-center gap-1.5"><span className={`h-2 w-2 rounded-full ${h.reached ? 'bg-emerald-500' : h.recv > 0 ? 'bg-blue-500' : 'bg-slate-300'}`} /><span className="font-mono">{h.hop}. {h.address || '* * *'}</span>{i < Math.min(6, list.length) - 1 && <span className="text-slate-300">→</span>}</div>)}
+        <div className="grid grid-cols-2 gap-2">
+          <div className="stat-tile"><div className="text-[10.5px] text-slate-500">已完成轮次</div><div className="mt-1 font-mono text-[18px] font-bold text-blue-600">{cycle}</div></div>
+          <div className="stat-tile"><div className="text-[10.5px] text-slate-500">到达跳数</div><div className="mt-1 font-mono text-[18px] font-bold text-emerald-600">{reached ? reached.hop : '--'}</div></div>
+        </div>
+        <div className="rounded-xl border border-sky-200/70 bg-sky-50/60 px-3 py-2 text-[11px] leading-relaxed text-sky-800/80">
+          自身发 ICMP 包、TTL 从 1 逐跳递增，按 TTL 过期回包定位每一跳，不再调用系统 tracert；每轮每跳采样 1–5 次（默认 1 次，与 WinMTR 一致），累计统计平均 / 最好 / 最差与丢包率，并按间隔持续轮询。
+        </div>
+        <div className="mt-auto space-y-1 text-[11px] text-slate-500">
+          <div className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-full bg-emerald-500" /> 已到达目标</div>
+          <div className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-full bg-blue-500" /> 中间路由</div>
+          <div className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-full bg-slate-300" /> 无响应（* * *）</div>
         </div>
       </aside>
       <main className="flex min-w-0 flex-1 flex-col gap-3">
         <div className={`${cardCls} flex min-h-0 flex-1 flex-col p-3`}>
-          <div className="mb-2 flex items-center justify-between"><div className="section-caption"><Network size={13} /> 路由链路可视化</div><div className="flex items-center gap-3 text-[11px] text-slate-500"><span className="flex items-center gap-1"><i className="inline-block h-2 w-2 rounded-full bg-emerald-500" /> 已到达目标</span><span className="flex items-center gap-1"><i className="inline-block h-2 w-2 rounded-full bg-blue-500" /> 路由节点</span><span className="flex items-center gap-1"><i className="inline-block h-2 w-2 rounded-full bg-slate-300" /> 超时</span></div></div>
-          {errorMsg && <div className="mb-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-[12px] leading-relaxed text-rose-700"><b>tracert 执行失败：</b>{errorMsg}</div>}
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <div className="section-caption"><Network size={13} /> 路由链路 <span className="font-normal text-slate-400">{list.length} 跳</span></div>
+            <div className="font-mono text-[11px] text-slate-500">{target ? `目标 ${target}` : '—'} · 第 {cycle} 轮</div>
+          </div>
+          {errorMsg && <div className="mb-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-[12px] leading-relaxed text-rose-700"><b>追踪失败：</b>{errorMsg}</div>}
           <div className="console-scroll min-h-0 flex-1">
-            {list.length === 0 ? <div className="flex h-[260px] flex-col items-center justify-center gap-2 text-slate-400"><Route size={22} className="opacity-50" /><span className="text-[12.5px]">{running ? `正在执行第 ${cycle + 1} 轮 tracert，请稍候…` : errorMsg ? '请检查目标地址或网络环境后重试' : '点击「开始」进行持续路由追踪'}</span></div> : (
+            {list.length === 0 ? (
+              <div className="flex h-[260px] flex-col items-center justify-center gap-2 text-slate-400">
+                <Route size={22} className="opacity-50" />
+                <span className="text-[12.5px]">{running ? '正在逐跳探测，第 1 跳结果稍后出现…' : errorMsg ? '请检查目标地址或网络环境后重试' : '点击「开始」进行逐跳路由追踪'}</span>
+              </div>
+            ) : (
               <table className="w-full border-separate border-spacing-y-1 text-left text-[12px]">
-                <thead className="text-[10.5px] uppercase tracking-wide text-slate-400"><tr><th className="w-14 pl-2">跳数</th><th className="w-44">节点地址</th><th>延迟分布</th><th className="w-16 text-right">最后</th><th className="w-16 text-right">平均</th><th className="w-16 pr-2 text-right">丢包</th></tr></thead>
+                <thead className="text-[10.5px] uppercase tracking-wide text-slate-400">
+                  <tr>
+                    <th className="w-12 pl-2">跳</th>
+                    <th className="w-44">节点地址</th>
+                    <th>延迟</th>
+                    <th className="w-16 text-right">最后</th>
+                    <th className="w-16 text-right">平均</th>
+                    <th className="w-16 text-right">最好</th>
+                    <th className="w-16 text-right">最差</th>
+                    <th className="w-16 text-right">丢包</th>
+                    <th className="w-16 pr-2 text-right">发送</th>
+                  </tr>
+                </thead>
                 <tbody>
-                  {list.map((h) => { const avg = h.recv ? h.sum / h.recv : null; const loss = h.sent ? (h.sent - h.recv) * 100 / h.sent : 0; const w = h.last !== null ? Math.max(4, Math.min(100, (h.last / maxRtt) * 100)) : 0; return (
-                    <tr key={h.hop} className="rounded-lg bg-slate-50/70">
-                      <td className="rounded-l-lg py-1.5 pl-2"><span className={`inline-flex h-6 w-6 items-center justify-center rounded-full text-[11px] font-bold text-white ${h.reached ? 'bg-emerald-500' : h.recv > 0 ? 'bg-blue-500' : 'bg-slate-300'}`}>{h.hop}</span></td>
-                      <td className="font-mono text-[12px] text-slate-700">{h.address || '* * *'}</td>
-                      <td><div className="h-2 w-full max-w-[260px] overflow-hidden rounded-full bg-slate-200/70"><div className={`h-full rounded-full ${h.reached ? 'bg-gradient-to-r from-emerald-400 to-emerald-500' : 'bg-gradient-to-r from-sky-400 to-blue-500'}`} style={{ width: `${w}%` }} /></div></td>
-                      <td className="text-right font-mono text-slate-700">{h.last !== null ? `${h.last}ms` : '--'}</td>
-                      <td className="text-right font-mono text-slate-600">{avg !== null ? `${avg.toFixed(1)}ms` : '--'}</td>
-                      <td className={`rounded-r-lg pr-2 text-right font-mono ${loss > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>{loss.toFixed(0)}%</td>
-                    </tr>
-                  ); })}
+                  {list.map((h) => {
+                    const w = h.last !== null ? Math.max(4, Math.min(100, (h.last / maxRtt) * 100)) : 0;
+                    const dot = h.reached ? 'bg-emerald-500' : h.recv > 0 ? 'bg-blue-500' : 'bg-slate-300';
+                    return (
+                      <tr key={h.hop} className="bg-slate-50/70">
+                        <td className="rounded-l-lg py-1.5 pl-2"><span className={`inline-flex h-6 w-6 items-center justify-center rounded-full text-[11px] font-bold text-white ${dot}`}>{h.hop}</span></td>
+                        <td className="font-mono text-[12px] text-slate-700">{h.address || '* * *'}</td>
+                        <td><div className="h-2 w-full max-w-[220px] overflow-hidden rounded-full bg-slate-200/70"><div className={`h-full rounded-full ${h.reached ? 'bg-emerald-500' : 'bg-blue-500'}`} style={{ width: `${w}%` }} /></div></td>
+                        <td className="text-right font-mono text-slate-700">{h.last !== null ? `${h.last}ms` : '--'}</td>
+                        <td className="text-right font-mono text-slate-600">{h.avg !== null ? `${h.avg}ms` : '--'}</td>
+                        <td className="text-right font-mono text-emerald-600">{h.best !== null ? `${h.best}ms` : '--'}</td>
+                        <td className="text-right font-mono text-amber-600">{h.worst !== null ? `${h.worst}ms` : '--'}</td>
+                        <td className={`text-right font-mono ${h.loss > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>{h.sent > 0 ? `${h.loss.toFixed(0)}%` : '--'}</td>
+                        <td className="rounded-r-lg pr-2 text-right font-mono text-slate-500">{h.sent}</td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             )}

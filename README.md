@@ -1,8 +1,19 @@
 # AtkkPing HeroUI
 
-ATKKPING（原 `丢包测试.exe` / `AtkkPingβ6`）的界面重制版：保留全部 ICMP 丢包测试功能，使用 **React 18 + HeroUI + Framer Motion + Tailwind CSS** 重写界面，并通过 **C# WebView2 宿主** 打包为**单个 exe 文件**，无需安装任何运行时依赖文件（Windows 10/11 自带 WebView2）。
+ATKKPING（原 `丢包测试.exe` / `AtkkPingβ6`）的界面重制版：保留全部 ICMP 丢包测试功能，使用 **React 18 + HeroUI + Tailwind CSS**（界面无动画）重写界面，并通过 **C# WebView2 宿主** 打包为**单个 exe 文件**，无需安装任何运行时依赖文件（Windows 10/11 自带 WebView2）。
 
-![界面预览](docs/preview-v132.png)
+![界面预览](docs/preview-v133.png)
+
+## v1.3.3 更新内容
+
+- **路由追踪重写为原生 ICMP 逐跳**：原来起 `tracert.exe` 并按 GBK（936）解析中文文本，代码页/系统语言一变就整块空白、也拿不到每跳统计。现在自己发 ICMP、`TTL` 从 1 逐跳递增，用 `TtlExpired` / `TtlReassemblyTimeExceeded` 回包定位每一跳、`Success` 判定到达，不再依赖系统 `tracert` 与中文解析。
+- **每跳统计**：累计 最后 / 平均 / 最好 / 最差 / 丢包率 / 发送数，跨轮次保留，读法与 WinMTR 一致；表格按跳序列出节点地址与延迟条，到达目标跳高亮。
+- **探测节奏修正**：逐跳起始时间错开（避免整轮同时打出几十个 ICMP 被路由器限速）、同一跳多次采样间隔 120ms、并发上限 8；上一轮已到目标就只探到那一跳，不再对目标之后的空跳发包。
+- **回包延时兜底**：.NET 的 `PingReply.RoundtripTime` 对 TTL 过期应答恒为 0，改用 `Stopwatch` 计时，每跳不再全显示 0ms。
+- **取消所有界面动画**：新增 `src/motion.tsx` 用 Proxy 把 `framer-motion` 的组件降级为普通 DOM 组件（丢弃 initial/animate/exit/transition/variants/whileHover/layout），`index.css` 全局封禁 `animation` / `transition` / 平滑滚动，移除极光装饰层、鼠标光斑与点击涟漪；前端 bundle 从 831KB 降到 734KB。
+- **DF 文案纠正**：`DF 不分段` 改为 `DF 不分片`（Don't Fragment），鼠标悬停提示其含义；`PacketTooBig` 的提示改为「已置 Don't Fragment，本跳 MTU 更小，包被丢弃」。
+- **参数校验**：每跳探测 1–5 次、最大跳数 1–64、每跳超时 200–5000ms 均做范围校验。
+
 
 ## v1.3.2 更新内容（P1 修复）
 

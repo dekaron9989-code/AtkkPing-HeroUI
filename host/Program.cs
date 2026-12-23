@@ -110,7 +110,6 @@ namespace AtkkPingHeroUI
         private readonly object recordsLock = new object();
         private readonly object helperLock = new object();
         private Process helperProc;
-        private Process mtrProc;
         private Thread worker;
         private readonly object runLock = new object();
         private volatile bool stopRequested;
@@ -191,7 +190,7 @@ namespace AtkkPingHeroUI
             catch { return fallback; }
         }
 
-        public string Version() { return "1.3.2"; }
+        public string Version() { return "1.3.3"; }
         public void Minimize() { if (form != null) form.WindowState = FormWindowState.Minimized; }
         public void Close() { if (form != null) form.BeginInvoke(new Action(delegate { form.Close(); })); }
         public bool IsMaximized() { return form != null && form.WindowState == FormWindowState.Maximized; }
@@ -207,7 +206,6 @@ namespace AtkkPingHeroUI
         public void Stop()
         {
             stopRequested = true;
-            try { if (mtrProc != null && !mtrProc.HasExited) mtrProc.Kill(); } catch { }
         }
 
         public void OpenLogFolder()
@@ -635,6 +633,7 @@ namespace AtkkPingHeroUI
                 if (port < 1 || port > 65535) return "端口需在 1 ~ 65535 之间。";
             }
             if (mode == "mtr" && (GetInt(c, "maxHops", 30) < 1 || GetInt(c, "maxHops", 30) > 64)) return "最大跳数需在 1 ~ 64 之间。";
+            if (mode == "mtr" && (GetInt(c, "probesPerHop", 1) < 1 || GetInt(c, "probesPerHop", 1) > 5)) return "每跳探测次数需在 1 ~ 5 之间。";
             return null;
         }
 
@@ -876,7 +875,7 @@ namespace AtkkPingHeroUI
                                 stream = ssl;
                             }
                             string hostHeader = port == (https ? 443 : 80) ? host : host + ":" + port;
-                            string req = "GET " + path + " HTTP/1.1\r\nHost: " + hostHeader + "\r\nUser-Agent: AtkkPing-HeroUI/1.3.2\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+                            string req = "GET " + path + " HTTP/1.1\r\nHost: " + hostHeader + "\r\nUser-Agent: AtkkPing-HeroUI/1.3.3\r\nAccept: */*\r\nConnection: close\r\n\r\n";
                             byte[] reqBytes = Encoding.ASCII.GetBytes(req);
                             var swReq = Stopwatch.StartNew();
                             stream.Write(reqBytes, 0, reqBytes.Length);
@@ -949,77 +948,140 @@ namespace AtkkPingHeroUI
             }
         }
 
+        /* 原生 ICMP 逐跳路由追踪：TTL 从 1 递增，收到「TTL 过期」即当前跳，
+           收到 Echo 应答即到达目标。原实现是起 tracert.exe 再按 GBK 解析中文输出，
+           语言/代码页一变就整块空白，也拿不到每跳的平均、最好/最差与累计丢包。 */
         private void RunMtr(Dictionary<string, object> cfg)
         {
             string host = GetStr(cfg, "host", "").Trim();
             int maxHops = Math.Max(1, Math.Min(64, GetInt(cfg, "maxHops", 30)));
-            int timeout = Math.Max(200, Math.Min(10000, GetInt(cfg, "timeout", 1000)));
+            int timeout = Math.Max(200, Math.Min(5000, GetInt(cfg, "timeout", 1000)));
             int interval = Math.Max(200, GetInt(cfg, "interval", 1000));
-            int cycle = 0;
+            int probes = Math.Max(1, Math.Min(5, GetInt(cfg, "probesPerHop", 1)));
+
             Emit("status", new Dictionary<string, object> { { "status", "running" }, { "logPath", "" } });
+            IPAddress target;
+            if (!TryResolve(host, out target))
+            {
+                Emit("mtrError", new Dictionary<string, object> { { "message", "无法解析目标主机：" + host } });
+                Emit("status", new Dictionary<string, object> { { "status", "stopped" }, { "reason", "error" }, { "logPath", "" } });
+                return;
+            }
+            string targetIp = target.ToString();
+            Emit("mtrTarget", new Dictionary<string, object> { { "host", host }, { "ip", targetIp } });
+
+            /* 跨轮次累计：丢包率 / 平均 / 最好 / 最差都按累计值算，读法与 WinMTR 一致。 */
+            var hSent = new int[maxHops + 2];
+            var hRecv = new int[maxHops + 2];
+            var hSum = new long[maxHops + 2];
+            var hBest = new int[maxHops + 2];
+            var hWorst = new int[maxHops + 2];
+            var hLast = new int[maxHops + 2];
+            var hAddr = new string[maxHops + 2];
+            for (int i = 0; i < hBest.Length; i++) { hBest[i] = -1; hWorst[i] = -1; hLast[i] = -1; hAddr[i] = ""; }
+            int prevReached = 0;
+
             try
             {
+                int cycle = 0;
                 while (!stopRequested)
                 {
                     cycle++;
-                    var psi = new ProcessStartInfo("tracert.exe", "-d -h " + maxHops + " -w " + timeout + " " + host);
-                    psi.UseShellExecute = false;
-                    psi.CreateNoWindow = true;
-                    psi.RedirectStandardOutput = true;
-                    psi.RedirectStandardError = true;
-                    try { psi.StandardOutputEncoding = Encoding.GetEncoding(936); psi.StandardErrorEncoding = Encoding.GetEncoding(936); } catch { }
-                    string destIp = "";
-                    try { IPAddress da; if (IPAddress.TryParse(host, out da)) destIp = da.ToString(); else { var rs = Dns.GetHostAddresses(host); foreach (var a in rs) if (a.AddressFamily == AddressFamily.InterNetwork) { destIp = a.ToString(); break; } } } catch { }
-                    mtrProc = Process.Start(psi);
-                    string errText = "";
-                    int exitCode = 0;
-                    try
-                    {
-                        string line;
-                        var reHop = new System.Text.RegularExpressions.Regex(@"^\s*(\d+)\s+(.*)$");
-                        var reMs = new System.Text.RegularExpressions.Regex(@"(<\s*)?(\d+)\s*ms", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-                        var reIp = new System.Text.RegularExpressions.Regex(@"\b(\d{1,3}(?:\.\d{1,3}){3})\b");
-                        while ((line = mtrProc.StandardOutput.ReadLine()) != null)
+                    long roundStart = Stopwatch.GetTimestamp();
+                    Emit("mtrCycle", new Dictionary<string, object> { { "cycle", cycle }, { "target", targetIp } });
+
+                    int reachedHop = 0;
+                    var rows = new List<Dictionary<string, object>>();
+                    var rowLock = new object();
+                    /* 上一轮已到目标就只探到那一跳，避免继续对目标之后的空跳发包（WinMTR 也是这个行为）。 */
+                    int probeLimit = prevReached > 0 ? Math.Min(maxHops, prevReached) : maxHops;
+                    System.Threading.Tasks.Parallel.For(1, probeLimit + 1,
+                        new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = Math.Min(8, probeLimit) },
+                        delegate(int ttl)
                         {
-                            if (stopRequested) break;
-                            var mh = reHop.Match(line);
-                            if (!mh.Success) continue;
-                            int hop = int.Parse(mh.Groups[1].Value);
-                            if (hop < 1 || hop > maxHops) continue;
-                            string rest = mh.Groups[2].Value;
-                            var mm = reMs.Match(rest);
-                            var mi = reIp.Match(rest);
-                            int? rttVal = null;
-                            if (mm.Success) rttVal = int.Parse(mm.Groups[2].Value);
-                            string address = mi.Success ? mi.Groups[1].Value : "";
-                            bool reached = !string.IsNullOrEmpty(destIp) && address == destIp && rttVal.HasValue;
-                            Emit("mtr", new Dictionary<string, object>
+                            if (stopRequested) return;
+                            /* 逐跳错开起始时间，避免整轮同时打出几十个 ICMP 被路由器限速丢包（否则丢包率虚高）。 */
+                            int stagger = Math.Min(400, (ttl - 1) * 20);
+                            if (stagger > 0) System.Threading.Thread.Sleep(stagger);
+                            int sentN = 0, okN = 0, sumRtt = 0, lastRtt = -1, bestRtt = -1, worstRtt = -1;
+                            string addr = "";
+                            bool reached = false;
+                            uint lastStatus = 0u;
+                            string category = "timeout";
+                            for (int p = 0; p < probes; p++)
                             {
-                                { "cycle", cycle }, { "hop", hop }, { "address", address },
-                                { "rtt", rttVal.HasValue ? (object)rttVal.Value : null }, { "reached", reached },
-                                { "status", rttVal.HasValue ? (address == destIp ? 0 : 11013) : 11010 },
-                                { "error", rttVal.HasValue ? "" : "请求超时" }, { "maxHops", maxHops }
-                            });
-                        }
-                        if (!stopRequested)
+                                if (stopRequested) break;
+                                uint status; uint rtt; int rtl; int rbytes; string address; string error;
+                                var swProbe = Stopwatch.StartNew();
+                                var res = Echo(targetIp, timeout, (byte)ttl, false, 32, out status, out rtt, out rtl, out rbytes, out address, out error);
+                                int probeMs = (int)swProbe.ElapsedMilliseconds;
+                                bool ok = res != null && GetBool(res, "ok", false);
+                                bool expired = status == 11013u || status == 11014u;
+                                sentN++;
+                                lastStatus = status;
+                                if (ok || expired)
+                                {
+                                    if (!string.IsNullOrEmpty(address)) addr = address;
+                                    /* 路由器回的 TTL 过期报文里 PingReply.RoundtripTime 恒为 0，
+                                       这里用自己掐的 Stopwatch 兜底，否则每一跳都会显示 0ms。 */
+                                    int r = (int)rtt;
+                                    if (r <= 0) r = probeMs;
+                                    okN++; sumRtt += r; lastRtt = r;
+                                    if (bestRtt < 0 || r < bestRtt) bestRtt = r;
+                                    if (r > worstRtt) worstRtt = r;
+                                    category = ok ? "ok" : "ttl";
+                                    if (ok) { reached = true; break; }
+                                }
+                                else category = status == 11010u ? "timeout" : "other";
+                                /* 同一跳的多次采样拉开间隔：多数路由器对 ICMP 差错报文限速 ~1 次/秒，连打会把丢包率抬高。 */
+                                if (p < probes - 1) System.Threading.Thread.Sleep(120);
+                            }
+                            lock (rowLock)
+                            {
+                                if (sentN == 0) return;
+                                hSent[ttl] += sentN;
+                                hRecv[ttl] += okN;
+                                hSum[ttl] += sumRtt;
+                                if (bestRtt >= 0 && (hBest[ttl] < 0 || bestRtt < hBest[ttl])) hBest[ttl] = bestRtt;
+                                if (worstRtt >= 0 && worstRtt > hWorst[ttl]) hWorst[ttl] = worstRtt;
+                                if (lastRtt >= 0) hLast[ttl] = lastRtt;
+                                if (!string.IsNullOrEmpty(addr)) hAddr[ttl] = addr;
+                                if (reached && (reachedHop == 0 || ttl < reachedHop)) reachedHop = ttl;
+                                AddRecord("mtr", ttl, targetIp, addr, lastRtt >= 0 ? (int?)lastRtt : null, 0, 32, null, lastStatus, category, reached ? "Reached" : category);
+                                rows.Add(new Dictionary<string, object> { { "hop", ttl }, { "last", lastRtt }, { "reached", reached } });
+                            }
+                        });
+
+                    rows.Sort(delegate(Dictionary<string, object> a, Dictionary<string, object> b) { return ((int)a["hop"]).CompareTo((int)b["hop"]); });
+                    int upto = reachedHop > 0 ? reachedHop : maxHops;
+                    foreach (var row in rows)
+                    {
+                        if (stopRequested) break;
+                        int ttl = (int)row["hop"];
+                        if (ttl > upto) break;
+                        int sentTotal = hSent[ttl], recvTotal = hRecv[ttl];
+                        Emit("mtr", new Dictionary<string, object>
                         {
-                            try { errText = mtrProc.StandardError.ReadToEnd(); } catch { }
-                            try { mtrProc.WaitForExit(1500); exitCode = mtrProc.ExitCode; } catch { }
-                        }
+                            { "hop", ttl },
+                            { "address", hAddr[ttl] },
+                            { "last", hLast[ttl] >= 0 ? (object)hLast[ttl] : null },
+                            { "rtt", hLast[ttl] >= 0 ? (object)hLast[ttl] : null },
+                            { "avg", recvTotal > 0 ? (object)Math.Round((double)hSum[ttl] / recvTotal, 1) : null },
+                            { "best", hBest[ttl] >= 0 ? (object)hBest[ttl] : null },
+                            { "worst", hWorst[ttl] >= 0 ? (object)hWorst[ttl] : null },
+                            { "loss", sentTotal > 0 ? Math.Round((sentTotal - recvTotal) * 100.0 / sentTotal, 1) : 0.0 },
+                            { "sent", sentTotal }, { "recv", recvTotal },
+                            { "reached", (bool)row["reached"] }
+                        });
                     }
-                    finally
-                    {
-                        try { if (mtrProc != null && !mtrProc.HasExited) mtrProc.Kill(); } catch { }
-                        mtrProc = null;
-                    }
-                    if (!stopRequested && exitCode != 0)
-                    {
-                        string msg = (errText ?? "").Trim();
-                        if (msg.Length > 300) msg = msg.Substring(0, 300);
-                        Emit("mtrError", new Dictionary<string, object> { { "message", string.IsNullOrEmpty(msg) ? ("tracert 执行失败（退出码 " + exitCode + "）") : msg } });
-                    }
-                    Emit("mtrCycle", new Dictionary<string, object> { { "cycle", cycle } });
-                    for (int w = 0; w < interval && !stopRequested; w += 25) Thread.Sleep(Math.Min(25, interval - w));
+                    prevReached = reachedHop > 0 ? reachedHop : 0;
+                    Emit("mtrCycleDone", new Dictionary<string, object> {
+                        { "cycle", cycle }, { "hops", upto }, { "reached", reachedHop > 0 }, { "target", targetIp }
+                    });
+
+                    int elapsed = (int)((Stopwatch.GetTimestamp() - roundStart) * 1000L / Stopwatch.Frequency);
+                    int rest = interval - elapsed;
+                    for (int w = 0; w < rest && !stopRequested; w += 25) Thread.Sleep(Math.Min(25, rest - w));
                 }
             }
             finally
@@ -1226,7 +1288,7 @@ namespace AtkkPingHeroUI
                 case 11041u: category = "unreachable"; text = "目标主机不可达（路由返回）"; return;
                 case 11013u: category = "ttl"; text = "TTL 传输中过期（路由跳数超限）"; return;
                 case 11014u: category = "ttl"; text = "TTL 重组超时"; return;
-                case 11009u: category = "filtered"; text = "数据包过大（DF 已置位，需要分段）"; return;
+                case 11009u: category = "filtered"; text = "数据包过大（已置 Don't Fragment，本跳 MTU 更小，包被丢弃）"; return;
                 case 11015u: category = "other"; text = "参数问题（路由返回 ICMP 参数错误）"; return;
                 case 11050u: category = "other"; text = "一般性故障（可能被防火墙过滤）"; return;
             }
@@ -1322,13 +1384,15 @@ namespace AtkkPingHeroUI
                         return EchoResult(false, false, false, false, status, error, size);
                     }
                     replyBytes = payloadSize;
+                    /* TTL 过期时 reply.Address 是回 ICMP 错误的那台路由器，逐跳追踪必须用它；
+                       同时非 Success 的应答也带 RoundtripTime，先统一取出。 */
+                    if (reply.Address != null && !reply.Address.Equals(IPAddress.Any)) address = reply.Address.ToString();
+                    if (reply.Status != IPStatus.TimedOut) rtt = (uint)reply.RoundtripTime;
                     switch (reply.Status)
                     {
                         case IPStatus.Success:
                             status = 0;
-                            rtt = (uint)reply.RoundtripTime;
                             if (reply.Options != null) replyTtl = reply.Options.Ttl;
-                            if (reply.Address != null) address = reply.Address.ToString();
                             error = "";
                             return EchoResult(true, false, false, false, 0, "", size);
                         case IPStatus.TimedOut: status = 11010; error = "请求超时"; break;
@@ -1339,7 +1403,7 @@ namespace AtkkPingHeroUI
                         case IPStatus.BadDestination: status = 11018; error = "目标地址无效"; break;
                         case IPStatus.TtlExpired: status = 11013; error = "TTL 传输中过期（路由跳数超限）"; break;
                         case IPStatus.TtlReassemblyTimeExceeded: status = 11014; error = "TTL 重组超时"; break;
-                        case IPStatus.PacketTooBig: status = 11009; error = "数据包过大（DF 已置位，需要分段）"; break;
+                        case IPStatus.PacketTooBig: status = 11009; error = "数据包过大（已置 Don't Fragment，本跳 MTU 更小，包被丢弃）"; break;
                         case IPStatus.ParameterProblem: status = 11015; error = "参数问题"; break;
                         default: status = 11050; error = "一般性故障（" + reply.Status + "）"; break;
                     }
