@@ -1,1 +1,104 @@
 # AtkkPing HeroUI
+
+ATKKPING（原 `丢包测试.exe` / `AtkkPingβ6`）的界面重制版：保留全部 ICMP 丢包测试功能，使用 **React 18 + HeroUI + Framer Motion + Tailwind CSS** 重写界面，并通过 **C# WebView2 宿主** 打包为**单个 exe 文件**，无需安装任何运行时依赖文件（Windows 10/11 自带 WebView2）。
+
+![界面预览](docs/preview.png)
+
+## 下载
+
+前往 [Releases](../../releases/latest) 下载 **`AtkkPing-HeroUI.exe`**，双击即可运行，单文件约 2 MB。
+
+> Windows 10/11 x64。程序启动时会将内嵌资源释放到 `%TEMP%\AtkkPingHeroUI_<hash>` 并加载运行，日志仍写入 exe 所在目录。
+
+## 功能
+
+与原版 ATKKPING 一致：
+
+- **目标主机**：支持 IPv4 地址或域名，快速填入 `127.0.0.1` / `localhost` / `192.168.1.1`
+- **Ping 间隔时间**：1–60000 ms，同时用作超时时间；可勾选「最快 Ping（忽略间隔）」
+- **Ping 次数**：1–999999 次，或「永远 Ping」
+- **TTL**：1–255
+- **数据量 (Data Size)**：0–1472 字节，一键「最大 MTU」（以太网 1472 字节），支持 **固定 / 随机 / 递增** 三种模式与范围、每档次数
+- **不分割数据包 (DF)**：设置 IP 头 Don't Fragment 标志
+- **停止条件**：累计/连续超时达到指定次数、运行指定秒数后停止、出现除超时外的错误时停止
+- **Ping 日志**：写入程序目录，文件名含时间与起止 IP；支持完整 / 小型 / 错误三种日志级别，可记录过迟响应（超过平均值指定百分比）
+- **统计信息**：发送包、超时、丢包率、最小/最大/平均 RTT、开始/经过/停止时间，实时 RTT 波形图与数据包流动点阵
+- **结果输出**：逐条彩色显示、按全部/回复/超时/异常筛选、自动滚动到最新一条、复制、另存为、清空
+- **界面**：白色亮色主题、圆角窗口、可拖动标题栏（上下左右自由移动）、动画渐变边框开始/停止按钮、点击波纹、卡片悬停流光、弹簧数字动画、紧凑弹窗
+
+## 技术架构
+
+```
+React + HeroUI + Framer Motion (src/)
+        │  WebView2 虚拟域名 http://atkkping.local
+        ▼
+C# WinForms + WebView2 宿主 (host/Program.cs)
+        │  IcmpSendEcho (ICMP.dll)  ← PowerShell 辅助降级 (helper/icmp.ps1)
+        ▼
+单文件 exe (single/Bootstrap.cs 内嵌全部资源并按需释放)
+```
+
+- 前端只负责界面；探测逻辑、日志、配置全部在 C# 宿主完成。
+- 若宿主进程直接调用 `ICMP.dll` 被系统拒绝（返回 code 5），自动回退到内嵌的 PowerShell ICMP 辅助脚本。
+- 窗口圆角：Win11 DWM `DWMWA_WINDOW_CORNER_PREFERENCE` + 窗口 `Region` 裁切。
+- 窗口拖动：标题栏按下时通过 `chrome.webview.postMessage('atkk-drag')` 通知宿主执行 `ReleaseCapture + WM_NCLBUTTONDOWN(HTCAPTION)`。
+
+## 项目结构
+
+```
+├─ src/                  React 前端源码
+│  ├─ App.tsx            主界面（HeroUI 组件 + 动画 + 交互）
+│  ├─ bridge.ts          WebView2 hostObjects 桥接
+│  ├─ index.css          亮色主题样式与动效
+│  └─ main.tsx           入口
+├─ host/Program.cs       C# 宿主：PingBridge（ICMP/日志/配置）+ MainForm（WebView2 窗口）
+├─ helper/icmp.ps1       ICMP 辅助脚本（PowerShell + Add-Type）
+├─ single/Bootstrap.cs   单文件引导器：解压内嵌资源并加载 app.dll
+├─ lib/                  WebView2 托管 DLL 与 x64 Loader（内嵌进 exe）
+├─ assets/               icon.ico / icon.png
+├─ build-single.ps1      一键构建单文件 exe
+├─ docs/preview.png      界面预览
+├─ index.html / vite.config.cjs / tailwind.config.cjs / postcss.config.cjs
+└─ package.json
+```
+
+## 从源码构建
+
+环境要求：Windows 10/11 x64、[Node.js](https://nodejs.org/) 18+、Windows 自带的 .NET Framework 4.x（`csc.exe`）。
+
+```powershell
+# 1. 安装前端依赖（pnpm 或 npm 均可）
+pnpm install
+# 或 npm install
+
+# 2. 构建单文件 exe（会先执行 Vite 构建，再编译 C# 宿主并内嵌所有资源）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build-single.ps1
+
+# 产物：dist\AtkkPing-HeroUI.exe
+```
+
+开发前端界面时可运行 `pnpm dev` 启动 Vite 开发服务器，但 ICMP 探测相关功能依赖 C# 宿主（`chrome.webview.hostObjects`），完整功能请运行构建后的 exe。
+
+## 配置与日志
+
+- 界面配置自动保存到 `%APPDATA%\AtkkPingHeroUI\settings.json`
+- Ping 日志默认写入 exe 所在目录（可在「选项 → Ping 日志」中启用），格式与原版兼容：
+
+```
+2026/12/23 14:58:46 
+---- 本文件由 AtkkPing.exe 创建 -----
+Ping from 192.168.6.18 to 127.0.0.1
+==============================================================================
+         Ping to 127.0.0.1 with 32 bytes of data and 32 of TTL:
+...
+```
+
+## 说明与致谢
+
+- 原版 ATKKPING：Copyright (C) 2000 by Tomoyoshi Tsuchiya, Allied Telesis, K.K. Systems Engineerings；汉化：偃月青龙。
+- 本项目为界面重制版，与原作者及 Allied Telesis 无关。
+- 仅用于网络设备评估与学习用途，请遵守当地法律法规。
+
+## License
+
+[MIT](LICENSE)

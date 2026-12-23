@@ -1,0 +1,8 @@
+node_modules/
+dist/
+wwwroot/
+.atkkping_runtime/
+docs/AtkkPing-HeroUI.exe
+*.log
+*.tmp
+.vite/
