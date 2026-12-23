@@ -1,0 +1,397 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { motion } from 'framer-motion';
+import { Button, Chip, Input, addToast } from '@heroui/react';
+import {
+  Activity, AlertTriangle, CheckCircle2, Database, Download, FileText, FolderOpen,
+  Gauge, Globe, ListPlus, Network, Play, Radar, Route, Server, ShieldCheck,
+  Square, Timer, Trash2, Upload, Wifi, WifiOff, XCircle,
+} from 'lucide-react';
+import { atkk } from './bridge';
+
+type Iface = { name: string; description: string; ip: string };
+type Line = { id: number; line: string; level: string; rtt?: number | null };
+type Stats = { sent: number; received: number; timeouts: number; errors: number; loss: number; min: number | null; max: number | null; avg: number | null };
+
+const EMPTY: Stats = { sent: 0, received: 0, timeouts: 0, errors: 0, loss: 0, min: null, max: null, avg: null };
+const inputCls = { inputWrapper: 'h-8 min-h-8 rounded-lg border border-slate-200 bg-white shadow-none data-[hover=true]:border-blue-300 group-data-[focus=true]:border-blue-500', input: 'font-mono !text-[12.5px] !text-slate-800' };
+const cardCls = 'glass-card rounded-2xl';
+
+function Num({ value, onChange, min = 1, max = 999999, w = 'w-[86px]', suffix }: { value: number; onChange: (n: number) => void; min?: number; max?: number; w?: string; suffix?: string }) {
+  return (
+    <div className="flex items-center gap-1">
+      <Input type="number" size="sm" min={min} max={max} value={String(value)} onValueChange={(v) => { const n = Number(v); onChange(Number.isFinite(n) ? n : 0); }}
+        classNames={{ ...inputCls, inputWrapper: `${inputCls.inputWrapper} ${w} !px-2`, input: `${inputCls.input} text-center` }} />
+      {suffix && <span className="text-[11.5px] text-slate-400">{suffix}</span>}
+    </div>
+  );
+}
+
+function Label({ children }: { children: React.ReactNode }) {
+  return <div className="mb-1.5 text-[11.5px] text-slate-500">{children}</div>;
+}
+
+function SourceSelect({ ifaces, value, onChange }: { ifaces: Iface[]; value: string; onChange: (v: string) => void }) {
+  return (
+    <select value={value} onChange={(e) => onChange(e.target.value)}
+      className="h-8 w-full rounded-lg border border-slate-200 bg-white px-2 text-[12px] text-slate-700 outline-none focus:border-blue-500">
+      <option value="">自动（系统默认路由）</option>
+      {ifaces.map((n) => <option key={n.ip + n.name} value={n.ip}>{n.name} — {n.ip}</option>)}
+    </select>
+  );
+}
+
+function StatGrid({ stats, labels }: { stats: Stats; labels?: { sent?: string; avg?: string } }) {
+  const items = [
+    { k: labels?.sent || '发送', v: stats.sent, c: 'text-blue-600' },
+    { k: '成功', v: stats.received, c: 'text-emerald-600' },
+    { k: '丢失 / 失败', v: `${stats.loss.toFixed(1)}%`, c: stats.loss > 0 ? 'text-rose-600' : 'text-emerald-600' },
+    { k: '最小耗时', v: stats.min !== null ? `${stats.min}ms` : '--', c: 'text-emerald-600' },
+    { k: '最大耗时', v: stats.max !== null ? `${stats.max}ms` : '--', c: 'text-amber-600' },
+    { k: labels?.avg || '平均耗时', v: stats.avg !== null ? `${stats.avg.toFixed(1)}ms` : '--', c: 'text-indigo-600' },
+  ];
+  return (
+    <div className="grid grid-cols-3 gap-2">
+      {items.map((x) => (
+        <div key={x.k} className="stat-tile">
+          <div className="text-[10.5px] text-slate-500">{x.k}</div>
+          <div className={`mt-1.5 font-mono text-[16px] font-bold leading-none ${x.c}`}>{x.v}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function Console({ lines, clear }: { lines: Line[]; clear: () => void }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => { const el = ref.current; if (!el) return; const id = requestAnimationFrame(() => el.scrollTo({ top: el.scrollHeight })); return () => cancelAnimationFrame(id); }, [lines]);
+  const color = (lv: string) => lv === 'summary' ? 'text-amber-600 font-semibold' : lv === 'timeout' ? 'text-rose-600' : lv === 'error' ? 'text-red-600' : lv === 'header' ? 'text-sky-700' : 'text-emerald-700';
+  return (
+    <div className="console-panel flex min-h-0 flex-1 flex-col rounded-2xl">
+      <div className="flex items-center justify-between border-b border-slate-100 bg-white/70 px-3 py-1.5">
+        <div className="flex items-center gap-2 text-[12px] font-bold text-slate-600"><FileText size={14} className="text-blue-500" /> 探测输出 <span className="font-normal text-[10.5px] text-slate-400">{lines.length} 行</span></div>
+        <button onClick={clear} className="rounded-md px-2 py-1 text-[11px] text-slate-500 hover:bg-rose-50 hover:text-rose-600"><Trash2 size={12} className="mr-1 inline" />清空</button>
+      </div>
+      <div ref={ref} className="console-scroll min-h-0 flex-1">
+        <div className="px-3 pb-3 pt-2 font-mono text-[12px] leading-[1.7]">
+          {lines.length === 0 ? <div className="flex h-[180px] flex-col items-center justify-center gap-2 text-slate-400"><Radar size={20} className="opacity-50" /><span className="text-[11.5px]">设置目标后点击「开始」</span></div>
+            : lines.map((l) => <div key={l.id} className={`flex items-start gap-2 whitespace-pre-wrap break-words ${color(l.level)}`}><span className="min-w-0 flex-1">{l.line}</span>{typeof l.rtt === 'number' && <span className="shrink-0 rounded bg-slate-100 px-1.5 text-[10px] text-slate-500">{l.rtt}ms</span>}</div>)}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function useProbe() {
+  const [lines, setLines] = useState<Line[]>([]);
+  const [stats, setStats] = useState<Stats>(EMPTY);
+  const [running, setRunning] = useState(false);
+  const idRef = useRef(0);
+  useEffect(() => {
+    const off = atkk.onEvent((ev) => {
+      if (ev.type === 'line') setLines((p) => [...p.slice(-600), { id: ++idRef.current, line: ev.line, level: ev.level, rtt: ev.rtt }]);
+      else if (ev.type === 'stats') setStats(ev.stats || EMPTY);
+      else if (ev.type === 'status') setRunning(ev.status === 'running');
+    });
+    return () => { off(); };
+  }, []);
+  const start = async (cfg: any) => {
+    setLines([]); setStats(EMPTY);
+    try { const r = await atkk.start(cfg); if (r && !r.ok) addToast({ title: '无法开始', description: r.error, color: 'danger', timeout: 4000 }); }
+    catch (e: any) { addToast({ title: '启动失败', description: e.message, color: 'danger' }); }
+  };
+  const stop = async () => { await atkk.stop(); };
+  return { lines, setLines, stats, running, start, stop };
+}
+
+function ProbeAction({ running, onStart, onStop }: { running: boolean; onStart: () => void; onStop: () => void }) {
+  return (
+    <motion.div whileHover={{ scale: 1.02 }} className={`action-stage h-9 w-full ${running ? 'stop-mode' : ''}`}>
+      <button className={`action-btn text-[14px] ${running ? 'stop-mode' : ''}`} onClick={running ? onStop : onStart}>
+        {running ? <><Square size={13} className="fill-white" /> 停止</> : <><Play size={14} className="fill-white" /> 开始</>}
+      </button>
+    </motion.div>
+  );
+}
+
+/* ======================= TCP Ping ======================= */
+export function TcpPanel({ ifaces }: { ifaces: Iface[] }) {
+  const [host, setHost] = useState('127.0.0.1');
+  const [port, setPort] = useState(80);
+  const [interval, setInterval_] = useState(1000);
+  const [timeout, setTimeout_] = useState(1000);
+  const [count, setCount] = useState(4);
+  const [forever, setForever] = useState(false);
+  const [sourceIp, setSourceIp] = useState('');
+  const { lines, setLines, stats, running, start, stop } = useProbe();
+  const go = () => start({ mode: 'tcp', host: host.trim(), port, interval, timeout: Math.max(timeout, 100), count: forever ? 1 : count, forever, sourceIp });
+  return (
+    <div className="flex h-[calc(100vh-48px)] min-h-0 gap-3 p-3">
+      <aside className={`${cardCls} flex w-[330px] shrink-0 flex-col gap-3 p-4`}>
+        <div className="section-caption"><Server size={14} /> TCP 端口连通探测</div>
+        <div><Label>目标主机</Label><Input size="sm" value={host} onValueChange={setHost} placeholder="IP 或域名，如 example.com" startContent={<Globe size={15} className="text-blue-500" />} classNames={{ inputWrapper: `${inputCls.inputWrapper} h-9 min-h-9 !px-3`, input: 'font-mono !text-[13px] !text-slate-800' }} /></div>
+        <div className="grid grid-cols-2 gap-3">
+          <div><Label>TCP 端口</Label><Num value={port} onChange={setPort} min={1} max={65535} w="w-full" /></div>
+          <div><Label>探测间隔</Label><Num value={interval} onChange={setInterval_} min={50} max={60000} w="w-full" suffix="ms" /></div>
+          <div><Label>连接超时</Label><Num value={timeout} onChange={setTimeout_} min={100} max={60000} w="w-full" suffix="ms" /></div>
+          <div><Label>探测次数{forever ? '（永远）' : ''}</Label><Num value={count} onChange={setCount} min={1} max={999999} w="w-full" /></div>
+        </div>
+        <label className="flex items-center gap-2 text-[12.5px] text-slate-600"><input type="checkbox" checked={forever} onChange={(e) => setForever(e.target.checked)} className="h-4 w-4 accent-blue-600" /> 永远探测直到手动停止</label>
+        <div><Label>源网卡 / 源 IP（多网卡出口选择）</Label><SourceSelect ifaces={ifaces} value={sourceIp} onChange={setSourceIp} /></div>
+        <div className="rounded-xl border border-sky-200/70 bg-sky-50/60 px-3 py-2 text-[11px] leading-relaxed text-sky-800/80">适用于服务器封禁 ICMP 的场景：对指定端口发起 TCP 三次握手并统计连接耗时。</div>
+        <div className="mt-auto"><ProbeAction running={running} onStart={go} onStop={stop} /></div>
+      </aside>
+      <main className="flex min-w-0 flex-1 flex-col gap-3">
+        <div className={`${cardCls} p-3`}><div className="mb-2 section-caption"><Activity size={13} /> TCP 探测统计</div><StatGrid stats={stats} labels={{ sent: 'TCP 发送', avg: '平均握手' }} /></div>
+        <Console lines={lines} clear={() => { setLines([]); }} />
+      </main>
+    </div>
+  );
+}
+
+/* ======================= HTTP / HTTPS ======================= */
+export function HttpPanel({ ifaces }: { ifaces: Iface[] }) {
+  const [protocol, setProtocol] = useState<'http' | 'https'>('https');
+  const [host, setHost] = useState('www.baidu.com');
+  const [port, setPort] = useState(443);
+  const [path, setPath] = useState('/');
+  const [interval, setInterval_] = useState(1000);
+  const [timeout, setTimeout_] = useState(3000);
+  const [count, setCount] = useState(4);
+  const [forever, setForever] = useState(false);
+  const [sourceIp, setSourceIp] = useState('');
+  const { lines, setLines, stats, running, start, stop } = useProbe();
+  const switchProto = (p: 'http' | 'https') => { setProtocol(p); if (p === 'https' && port === 80) setPort(443); if (p === 'http' && port === 443) setPort(80); };
+  const go = () => start({ mode: protocol, host: host.trim(), port, path: path || '/', interval, timeout: Math.max(timeout, 300), count: forever ? 1 : count, forever, sourceIp });
+  return (
+    <div className="flex h-[calc(100vh-48px)] min-h-0 gap-3 p-3">
+      <aside className={`${cardCls} flex w-[350px] shrink-0 flex-col gap-3 p-4`}>
+        <div className="section-caption"><ShieldCheck size={14} /> HTTP / HTTPS 探测</div>
+        <div className="grid grid-cols-2 gap-2 rounded-xl bg-slate-100/80 p-1">
+          {(['http', 'https'] as const).map((p) => <button key={p} onClick={() => switchProto(p)} className={`rounded-lg py-1.5 text-[12.5px] font-semibold transition ${protocol === p ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-500'}`}>{p === 'http' ? 'HTTP' : 'HTTPS'}</button>)}
+        </div>
+        <div><Label>目标主机 / 域名</Label><Input size="sm" value={host} onValueChange={setHost} placeholder="example.com" classNames={{ inputWrapper: `${inputCls.inputWrapper} h-9 min-h-9 !px-3`, input: 'font-mono !text-[13px] !text-slate-800' }} /></div>
+        <div className="grid grid-cols-2 gap-3">
+          <div><Label>端口</Label><Num value={port} onChange={setPort} min={1} max={65535} w="w-full" /></div>
+          <div><Label>路径 / Path</Label><Input size="sm" value={path} onValueChange={setPath} classNames={{ ...inputCls, inputWrapper: `${inputCls.inputWrapper} w-full` }} /></div>
+          <div><Label>探测间隔</Label><Num value={interval} onChange={setInterval_} min={50} max={60000} w="w-full" suffix="ms" /></div>
+          <div><Label>超时</Label><Num value={timeout} onChange={setTimeout_} min={300} max={60000} w="w-full" suffix="ms" /></div>
+          <div><Label>探测次数{forever ? '（永远）' : ''}</Label><Num value={count} onChange={setCount} min={1} max={999999} w="w-full" /></div>
+          <div><Label>源网卡 / 源 IP</Label><SourceSelect ifaces={ifaces} value={sourceIp} onChange={setSourceIp} /></div>
+        </div>
+        <label className="flex items-center gap-2 text-[12.5px] text-slate-600"><input type="checkbox" checked={forever} onChange={(e) => setForever(e.target.checked)} className="h-4 w-4 accent-blue-600" /> 永远探测直到手动停止</label>
+        <div className="rounded-xl border border-indigo-200/70 bg-indigo-50/60 px-3 py-2 text-[11px] leading-relaxed text-indigo-800/80">每轮记录 DNS/建连、TLS 握手（HTTPS）、首字节 TTFB、响应状态码与总耗时；HTTPS 忽略本机证书校验错误。</div>
+        <div className="mt-auto"><ProbeAction running={running} onStart={go} onStop={stop} /></div>
+      </aside>
+      <main className="flex min-w-0 flex-1 flex-col gap-3">
+        <div className={`${cardCls} p-3`}><div className="mb-2 section-caption"><Activity size={13} /> HTTP 探测统计</div><StatGrid stats={stats} labels={{ sent: '探测请求', avg: '平均总耗时' }} /></div>
+        <Console lines={lines} clear={() => { setLines([]); }} />
+      </main>
+    </div>
+  );
+}
+
+/* ======================= MTR ======================= */
+type Hop = { hop: number; address: string; last: number | null; sum: number; recv: number; sent: number; reached: boolean };
+export function MtrPanel() {
+  const [host, setHost] = useState('223.5.5.5');
+  const [maxHops, setMaxHops] = useState(20);
+  const [timeout, setTimeout_] = useState(1000);
+  const [interval, setInterval_] = useState(1000);
+  const [running, setRunning] = useState(false);
+  const [cycle, setCycle] = useState(0);
+  const [hops, setHops] = useState<Record<number, Hop>>({});
+  useEffect(() => {
+    const off = atkk.onEvent((ev) => {
+      if (ev.type === 'status') setRunning(ev.status === 'running');
+      else if (ev.type === 'mtrCycle') setCycle(ev.cycle);
+      else if (ev.type === 'mtr') {
+        setHops((prev) => {
+          const old = prev[ev.hop] || { hop: ev.hop, address: '', last: null, sum: 0, recv: 0, sent: 0, reached: false };
+          const n = { ...old, sent: old.sent + 1, last: typeof ev.rtt === 'number' ? ev.rtt : old.last, reached: !!ev.reached };
+          if (ev.address) n.address = ev.address;
+          if (typeof ev.rtt === 'number') { n.recv += 1; n.sum += ev.rtt; }
+          return { ...prev, [ev.hop]: n };
+        });
+      }
+    });
+    return () => { off(); };
+  }, []);
+  const go = async () => {
+    setHops({}); setCycle(0);
+    const r = await atkk.start({ mode: 'mtr', host: host.trim(), maxHops, timeout, interval });
+    if (r && !r.ok) addToast({ title: '无法开始', description: r.error, color: 'danger', timeout: 4000 });
+  };
+  const stop = async () => { await atkk.stop(); };
+  const list = Object.values(hops).sort((a, b) => a.hop - b.hop);
+  const maxRtt = Math.max(50, ...list.map((h) => h.last || 0));
+  return (
+    <div className="flex h-[calc(100vh-48px)] min-h-0 gap-3 p-3">
+      <aside className={`${cardCls} flex w-[320px] shrink-0 flex-col gap-3 p-4`}>
+        <div className="section-caption"><Route size={14} /> MTR 持续路由追踪</div>
+        <div><Label>目标主机</Label><Input size="sm" value={host} onValueChange={setHost} placeholder="IP 或域名" startContent={<Route size={15} className="text-blue-500" />} classNames={{ inputWrapper: `${inputCls.inputWrapper} h-9 min-h-9 !px-3`, input: 'font-mono !text-[13px] !text-slate-800' }} /></div>
+        <div className="grid grid-cols-2 gap-3">
+          <div><Label>最大跳数</Label><Num value={maxHops} onChange={setMaxHops} min={1} max={64} w="w-full" /></div>
+          <div><Label>每跳超时</Label><Num value={timeout} onChange={setTimeout_} min={200} max={10000} w="w-full" suffix="ms" /></div>
+          <div><Label>轮询间隔</Label><Num value={interval} onChange={setInterval_} min={200} max={60000} w="w-full" suffix="ms" /></div>
+          <div><Label>已完成轮次</Label><div className="flex h-8 items-center rounded-lg bg-slate-50 px-3 font-mono text-[13px] font-bold text-blue-600">{cycle}</div></div>
+        </div>
+        <ProbeAction running={running} onStart={go} onStop={stop} />
+        <div className="rounded-xl border border-amber-200/70 bg-amber-50/60 px-3 py-2 text-[11px] leading-relaxed text-amber-800/80">逐跳递增 TTL 持续探测，每轮统计各跳的延迟与丢包，快速定位链路中断或高延迟节点。</div>
+        <div className="mt-auto space-y-1.5 text-[11px] text-slate-500">
+          {list.slice(0, 6).map((h, i) => <div key={h.hop} className="flex items-center gap-1.5"><span className={`h-2 w-2 rounded-full ${h.reached ? 'bg-emerald-500' : h.recv > 0 ? 'bg-blue-500' : 'bg-slate-300'}`} /><span className="font-mono">{h.hop}. {h.address || '* * *'}</span>{i < Math.min(6, list.length) - 1 && <span className="text-slate-300">→</span>}</div>)}
+        </div>
+      </aside>
+      <main className="flex min-w-0 flex-1 flex-col gap-3">
+        <div className={`${cardCls} flex min-h-0 flex-1 flex-col p-3`}>
+          <div className="mb-2 flex items-center justify-between"><div className="section-caption"><Network size={13} /> 路由链路可视化</div><div className="flex items-center gap-3 text-[11px] text-slate-500"><span className="flex items-center gap-1"><i className="inline-block h-2 w-2 rounded-full bg-emerald-500" /> 已到达目标</span><span className="flex items-center gap-1"><i className="inline-block h-2 w-2 rounded-full bg-blue-500" /> 路由节点</span><span className="flex items-center gap-1"><i className="inline-block h-2 w-2 rounded-full bg-slate-300" /> 超时</span></div></div>
+          <div className="console-scroll min-h-0 flex-1">
+            {list.length === 0 ? <div className="flex h-[260px] flex-col items-center justify-center gap-2 text-slate-400"><Route size={22} className="opacity-50" /><span className="text-[11.5px]">点击「开始」进行持续路由追踪</span></div> : (
+              <table className="w-full border-separate border-spacing-y-1 text-left text-[12px]">
+                <thead className="text-[10.5px] uppercase tracking-wide text-slate-400"><tr><th className="w-14 pl-2">跳数</th><th className="w-44">节点地址</th><th>延迟分布</th><th className="w-16 text-right">最后</th><th className="w-16 text-right">平均</th><th className="w-16 pr-2 text-right">丢包</th></tr></thead>
+                <tbody>
+                  {list.map((h) => { const avg = h.recv ? h.sum / h.recv : null; const loss = h.sent ? (h.sent - h.recv) * 100 / h.sent : 0; const w = h.last !== null ? Math.max(4, Math.min(100, (h.last / maxRtt) * 100)) : 0; return (
+                    <tr key={h.hop} className="rounded-lg bg-slate-50/70">
+                      <td className="rounded-l-lg py-1.5 pl-2"><span className={`inline-flex h-6 w-6 items-center justify-center rounded-full text-[11px] font-bold text-white ${h.reached ? 'bg-emerald-500' : h.recv > 0 ? 'bg-blue-500' : 'bg-slate-300'}`}>{h.hop}</span></td>
+                      <td className="font-mono text-[12px] text-slate-700">{h.address || '* * *'}</td>
+                      <td><div className="h-2 w-full max-w-[260px] overflow-hidden rounded-full bg-slate-200/70"><motion.div className={`h-full rounded-full ${h.reached ? 'bg-gradient-to-r from-emerald-400 to-emerald-500' : 'bg-gradient-to-r from-sky-400 to-blue-500'}`} animate={{ width: `${w}%` }} transition={{ duration: 0.4 }} /></div></td>
+                      <td className="text-right font-mono text-slate-700">{h.last !== null ? `${h.last}ms` : '--'}</td>
+                      <td className="text-right font-mono text-slate-600">{avg !== null ? `${avg.toFixed(1)}ms` : '--'}</td>
+                      <td className={`rounded-r-lg pr-2 text-right font-mono ${loss > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>{loss.toFixed(0)}%</td>
+                    </tr>
+                  ); })}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </div>
+      </main>
+    </div>
+  );
+}
+
+/* ======================= Batch Ping ======================= */
+type Target = { key: string; host: string; note: string; group: string; enabled: boolean };
+type BatchRow = { ok?: boolean; rtt?: number | null; sent?: number; received?: number; loss?: number; min?: number | null; max?: number | null; avg?: number | null; last?: number | null; error?: string; time?: string };
+const STORE_KEY = 'atkk_batch_targets_v2';
+
+function parseImport(text: string): Target[] {
+  const out: Target[] = [];
+  const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/);
+  let start = 0;
+  if (lines[0] && /host|ip|hostname|主机|目标/i.test(lines[0])) start = 1;
+  for (let i = start; i < lines.length; i++) {
+    const raw = lines[i].trim(); if (!raw || raw.startsWith('#')) continue;
+    let parts: string[];
+    if (raw.includes(',')) parts = raw.split(',').map((s) => s.trim().replace(/^"|"$/g, ''));
+    else parts = raw.split(/\s+/);
+    const host = (parts[0] || '').trim(); if (!host) continue;
+    out.push({ key: `${host}|${parts[2] || ''}|${Date.now()}|${i}`, host, note: parts[1] || '', group: parts[2] || '默认分组', enabled: true });
+  }
+  return out;
+}
+
+export function BatchPanel() {
+  const [targets, setTargets] = useState<Target[]>(() => { try { const s = localStorage.getItem(STORE_KEY); return s ? JSON.parse(s) : []; } catch { return []; } });
+  const [rows, setRows] = useState<Record<string, BatchRow>>({});
+  const [running, setRunning] = useState(false);
+  const [groupFilter, setGroupFilter] = useState('全部');
+  const [interval, setInterval_] = useState(1000);
+  const [timeout, setTimeout_] = useState(1000);
+  const [newHost, setNewHost] = useState(''); const [newNote, setNewNote] = useState(''); const [newGroup, setNewGroup] = useState('默认分组');
+  const fileRef = useRef<HTMLInputElement>(null);
+  const startTimeRef = useRef<Record<string, number>>({});
+  useEffect(() => { try { localStorage.setItem(STORE_KEY, JSON.stringify(targets)); } catch {} }, [targets]);
+  useEffect(() => {
+    const off = atkk.onEvent((ev) => {
+      if (ev.type === 'status') setRunning(ev.status === 'running');
+      else if (ev.type === 'batch') {
+        const host = ev.host as string;
+        setRows((p) => ({ ...p, [host]: { ok: ev.ok, rtt: ev.rtt, sent: ev.sent, received: ev.received, loss: ev.loss, min: ev.min, max: ev.max, avg: ev.avg, last: ev.last, error: ev.error, time: new Date().toLocaleTimeString('zh-CN', { hour12: false }) } }));
+      }
+    });
+    return () => { off(); };
+  }, []);
+  const groups = useMemo(() => ['全部', ...Array.from(new Set(targets.map((t) => t.group || '默认分组')))], [targets]);
+  const visible = useMemo(() => targets.filter((t) => groupFilter === '全部' || (t.group || '默认分组') === groupFilter), [targets, groupFilter]);
+  const update = (key: string, p: Partial<Target>) => setTargets((ts) => ts.map((t) => t.key === key ? { ...t, ...p } : t));
+  const addTarget = () => { const h = newHost.trim(); if (!h) return; setTargets((ts) => [...ts, { key: `${h}|${Date.now()}`, host: h, note: newNote.trim(), group: newGroup.trim() || '默认分组', enabled: true }]); setNewHost(''); setNewNote(''); };
+  const onFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0]; if (!f) return;
+    const txt = await f.text(); const incoming = parseImport(txt);
+    setTargets((ts) => { const seen = new Set(ts.map((t) => `${t.host}|${t.group}`)); const add = incoming.filter((t) => !seen.has(`${t.host}|${t.group}`)); return [...ts, ...add]; });
+    addToast({ title: `已导入 ${incoming.length} 条主机记录`, color: 'success', timeout: 2000 }); e.target.value = '';
+  };
+  const go = async () => {
+    const list = targets.filter((t) => t.enabled && t.host.trim()).map((t) => ({ host: t.host.trim(), note: t.note, group: t.group || '默认分组' }));
+    if (!list.length) { addToast({ title: '请先添加或导入主机', color: 'warning', timeout: 2000 }); return; }
+    setRows({});
+    const r = await atkk.start({ mode: 'batch', targets: list, interval, timeout, forever: true, count: 1, ttl: 32, dataSize: 32 });
+    if (r && !r.ok) addToast({ title: '无法开始', description: r.error, color: 'danger', timeout: 4000 });
+  };
+  const stop = async () => { await atkk.stop(); };
+  const templateDownload = () => { const blob = new Blob(['host,note,group\r\nexample.com,官网,DNS\r\n223.5.5.5,阿里DNS,公共DNS\r\n192.168.1.1,网关,内网\r\n'], { type: 'text/csv;charset=utf-8' }); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'atkkping-hosts-template.csv'; a.click(); URL.revokeObjectURL(a.href); };
+  return (
+    <div className="flex h-[calc(100vh-48px)] min-h-0 gap-3 p-3">
+      <aside className={`${cardCls} flex w-[300px] shrink-0 flex-col gap-3 p-4`}>
+        <div className="section-caption"><Database size={14} /> 批量 Ping / 主机清单</div>
+        <div className="grid grid-cols-2 gap-3">
+          <div><Label>批量间隔</Label><Num value={interval} onChange={setInterval_} min={200} max={60000} w="w-full" suffix="ms" /></div>
+          <div><Label>单目标超时</Label><Num value={timeout} onChange={setTimeout_} min={100} max={60000} w="w-full" suffix="ms" /></div>
+        </div>
+        <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
+          <div className="mb-2 text-[12px] font-semibold text-slate-600">添加主机</div>
+          <div className="flex flex-col gap-2">
+            <Input size="sm" placeholder="IP / 域名 *" value={newHost} onValueChange={setNewHost} classNames={{ ...inputCls, inputWrapper: `${inputCls.inputWrapper} w-full` }} />
+            <div className="grid grid-cols-2 gap-2">
+              <Input size="sm" placeholder="备注" value={newNote} onValueChange={setNewNote} classNames={{ ...inputCls, inputWrapper: `${inputCls.inputWrapper} w-full` }} />
+              <Input size="sm" placeholder="分组" value={newGroup} onValueChange={setNewGroup} classNames={{ ...inputCls, inputWrapper: `${inputCls.inputWrapper} w-full` }} />
+            </div>
+            <Button size="sm" color="primary" className="h-8 text-[12.5px]" onPress={addTarget}><ListPlus size={14} /> 添加到清单</Button>
+          </div>
+        </div>
+        <div className="flex flex-col gap-2">
+          <input ref={fileRef} type="file" accept=".txt,.csv,text/plain,text/csv" className="hidden" onChange={onFile} />
+          <Button size="sm" variant="flat" className="h-8 border border-blue-200 bg-blue-50 text-[12.5px] text-blue-600" onPress={() => fileRef.current?.click()}><Upload size={14} /> 导入 txt / csv 主机清单</Button>
+          <div className="grid grid-cols-2 gap-2">
+            <Button size="sm" variant="flat" className="h-8 border border-slate-200 bg-white text-[12px] text-slate-600" onPress={templateDownload}><Download size={13} /> CSV 模板</Button>
+            <Button size="sm" variant="flat" className="h-8 border border-rose-200 bg-rose-50 text-[12px] text-rose-600" onPress={() => { setTargets([]); setRows({}); }}><Trash2 size={13} /> 清空清单</Button>
+          </div>
+        </div>
+        <div className="rounded-xl border border-sky-200/70 bg-sky-50/60 px-3 py-2 text-[11px] leading-relaxed text-sky-800/80">txt 每行一个主机（可写 <span className="font-mono">host 备注 分组</span> 或逗号分隔）；csv 列：<span className="font-mono">host,note,group</span>。清单保存在本地。</div>
+        <div className="mt-auto"><ProbeAction running={running} onStart={go} onStop={stop} /></div>
+      </aside>
+      <main className="flex min-w-0 flex-1 flex-col gap-3">
+        <div className={`${cardCls} flex min-h-0 flex-1 flex-col p-3`}>
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <div className="section-caption"><Activity size={13} /> 多目标监控 <span className="font-normal text-slate-400">({visible.length} / {targets.length})</span></div>
+            <div className="flex flex-wrap items-center gap-1">{groups.map((g) => <button key={g} onClick={() => setGroupFilter(g)} className={`rounded-full border px-2.5 py-[2px] text-[11px] transition ${groupFilter === g ? 'border-blue-300 bg-blue-50 text-blue-600' : 'border-slate-200 bg-white text-slate-500 hover:text-slate-700'}`}>{g}</button>)}</div>
+          </div>
+          <div className="console-scroll min-h-0 flex-1">
+            {targets.length === 0 ? <div className="flex h-[300px] flex-col items-center justify-center gap-2 text-slate-400"><Network size={24} className="opacity-40" /><span className="text-[12px]">导入主机清单或手动添加主机后开始批量监控</span></div> : (
+              <table className="w-full border-separate border-spacing-y-1 text-left text-[12px]">
+                <thead className="text-[10.5px] uppercase tracking-wide text-slate-400"><tr><th className="w-8 pl-2">启用</th><th className="w-44">主机</th><th className="w-28">备注</th><th className="w-24">分组</th><th className="w-20">状态</th><th className="w-14 text-right">发送</th><th className="w-16 text-right">丢包</th><th className="w-16 text-right">平均</th><th className="w-28 text-right">最小 / 最大</th><th className="w-20 text-right">最后</th><th className="w-8"></th></tr></thead>
+                <tbody>
+                  {visible.map((t) => { const r = rows[t.host] || {}; const loss = r.loss ?? 0; return (
+                    <tr key={t.key} className="bg-slate-50/70 hover:bg-blue-50/40">
+                      <td className="rounded-l-lg py-1 pl-2"><input type="checkbox" checked={t.enabled} onChange={(e) => update(t.key, { enabled: e.target.checked })} className="h-3.5 w-3.5 accent-blue-600" /></td>
+                      <td className="font-mono text-[12px] text-slate-800">{t.host}</td>
+                      <td><input value={t.note} onChange={(e) => update(t.key, { note: e.target.value })} placeholder="备注" className="w-full rounded border border-transparent bg-transparent px-1 py-0.5 text-[11.5px] text-slate-600 outline-none hover:border-slate-200 focus:border-blue-400 focus:bg-white" /></td>
+                      <td><input value={t.group} onChange={(e) => update(t.key, { group: e.target.value })} placeholder="分组" className="w-full rounded border border-transparent bg-transparent px-1 py-0.5 text-[11.5px] text-slate-600 outline-none hover:border-slate-200 focus:border-blue-400 focus:bg-white" /></td>
+                      <td>{r.sent ? (r.ok ? <span className="inline-flex items-center gap-1 text-emerald-600"><span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />正常</span> : <span className="inline-flex items-center gap-1 text-rose-600"><span className="h-1.5 w-1.5 rounded-full bg-rose-500" />异常</span>) : <span className="text-slate-400">待探测</span>}</td>
+                      <td className="text-right font-mono text-slate-600">{r.sent ?? 0}</td>
+                      <td className={`text-right font-mono ${loss > 0 ? 'text-rose-600' : r.sent ? 'text-emerald-600' : 'text-slate-400'}`}>{r.sent ? `${loss.toFixed(1)}%` : '--'}</td>
+                      <td className="text-right font-mono text-indigo-600">{r.avg !== null && r.avg !== undefined ? `${r.avg.toFixed(1)}ms` : '--'}</td>
+                      <td className="text-right font-mono text-slate-500">{r.min !== null && r.min !== undefined ? `${r.min} / ${r.max}ms` : '--'}</td>
+                      <td className="text-right font-mono text-slate-700">{r.last !== null && r.last !== undefined ? `${r.last}ms` : '--'}</td>
+                      <td className="rounded-r-lg pr-1 text-right"><button onClick={() => setTargets((ts) => ts.filter((x) => x.key !== t.key))} title="移除" className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"><XCircle size={13} /></button></td>
+                    </tr>
+                  ); })}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </div>
+      </main>
+    </div>
+  );
+}

@@ -22,7 +22,8 @@ html, body, #root {
 
 .app-shell {
   position: relative;
-  height: 100%;
+  height: 100vh;
+  max-height: 100vh;
   display: flex;
   flex-direction: column;
   isolation: isolate;
@@ -258,3 +259,70 @@ html, body, #root {
 .input-shell input {
   font-variant-numeric: tabular-nums;
 }
+
+/* ================= v1.1 横版工作区 ================= */
+.workspace {
+  flex: 1;
+  min-height: 0;
+  height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px 12px;
+}
+.workspace-side,
+.workspace-main {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.workspace-main {
+  flex: 1;
+  min-height: 0;
+}
+@media (min-width: 880px) {
+  .workspace { flex-direction: row; }
+  .workspace-side {
+    width: 356px;
+    flex: none;
+    overflow-y: auto;
+    padding-right: 2px;
+    scrollbar-gutter: stable;
+  }
+  .workspace-side::-webkit-scrollbar { width: 6px; }
+  .workspace-side::-webkit-scrollbar-thumb { background: rgba(22,119,255,0.22); border-radius: 999px; }
+  .workspace-side::-webkit-scrollbar-thumb:hover { background: rgba(22,119,255,0.4); }
+}
+@media (max-width: 879px) {
+  .workspace { overflow-y: auto; }
+  .workspace-side { flex: none; }
+}
+
+/* ================= 结果右键菜单 ================= */
+.ctx-menu {
+  position: fixed;
+  z-index: 60;
+  min-width: 176px;
+  padding: 4px;
+  border-radius: 12px;
+  background: #fff;
+  border: 1px solid rgba(226, 232, 240, 0.95);
+  box-shadow: 0 12px 32px -12px rgba(15, 23, 42, 0.35), 0 2px 6px rgba(15, 23, 42, 0.06);
+}
+.ctx-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  color: #334155;
+  text-align: left;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+.ctx-item:hover { background: rgba(22, 119, 255, 0.08); color: #1677ff; }
+.ctx-item.danger:hover { background: rgba(244, 63, 94, 0.10); color: #e11d48; }
+.ctx-item:disabled { opacity: 0.4; cursor: default; }
+.ctx-item svg { flex: none; }

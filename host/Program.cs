@@ -1,14 +1,17 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -50,23 +53,69 @@ namespace AtkkPingHeroUI
         [DllImport("dwmapi.dll")] internal static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
     }
 
+    /// <summary>单次探测任务的统计累加器（v1.1 增加抖动、标准差、百分位与错误分类计数）</summary>
+    internal sealed class RunState
+    {
+        public const int SampleWindow = 5000; // 抖动/百分位仅统计最近 N 个样本，避免长跑内存膨胀
+
+        public int Sent, Received, Timeouts, Errors;
+        public int ErrUnreachable, ErrTtl, ErrFiltered, ErrResolve, ErrPermission, ErrOther;
+        public int Min = int.MaxValue, Max;
+        public long Sum;
+        public double Avg;
+
+        public readonly List<int> Window = new List<int>();
+        private int lastRtt = -1;
+        public double JitterSum;
+        public int JitterCount;
+        public double? StdDev;
+        public object P50, P90, P95, P99;
+
+        public DateTime StartedAt;
+
+        public void Reset(DateTime startedAt)
+        {
+            Sent = 0; Received = 0; Timeouts = 0; Errors = 0;
+            ErrUnreachable = 0; ErrTtl = 0; ErrFiltered = 0; ErrResolve = 0; ErrPermission = 0; ErrOther = 0;
+            Min = int.MaxValue; Max = 0; Sum = 0; Avg = 0;
+            Window.Clear(); lastRtt = -1; JitterSum = 0; JitterCount = 0;
+            StdDev = null; P50 = null; P90 = null; P95 = null; P99 = null;
+            StartedAt = startedAt;
+        }
+
+        public void AddSample(int rtt)
+        {
+            Received++;
+            Sum += rtt;
+            if (rtt < Min) Min = rtt;
+            if (rtt > Max) Max = rtt;
+            Avg = (double)Sum / Received;
+
+            if (lastRtt >= 0) { JitterSum += Math.Abs(rtt - lastRtt); JitterCount++; }
+            lastRtt = rtt;
+
+            Window.Add(rtt);
+            if (Window.Count > SampleWindow) Window.RemoveRange(0, Window.Count - SampleWindow);
+        }
+    }
+
     [ComVisible(true)]
     [ClassInterface(ClassInterfaceType.AutoDispatch)]
     public class PingBridge
     {
+        private const int RecordCap = 50000; // 结果记录上限（CSV 导出用），超出滚动丢弃最旧记录
         private readonly MainForm form;
         private readonly JavaScriptSerializer json = new JavaScriptSerializer();
-        private readonly string settingsPath;
+        private readonly List<Dictionary<string, object>> records = new List<Dictionary<string, object>>();
+        private readonly object recordsLock = new object();
         private readonly object helperLock = new object();
         private Process helperProc;
-        private string helperError = "";
         private Thread worker;
         private volatile bool stopRequested;
 
         public PingBridge(MainForm form)
         {
             this.form = form;
-            settingsPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "AtkkPingHeroUI", "settings.json");
         }
 
         public void Dispose()
@@ -83,6 +132,38 @@ namespace AtkkPingHeroUI
             }
         }
 
+        public static string SettingsFile()
+        {
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "AtkkPingHeroUI", "settings.json");
+        }
+
+        public static Dictionary<string, object> ReadSettingsFile()
+        {
+            try
+            {
+                var path = SettingsFile();
+                if (File.Exists(path))
+                {
+                    var parsed = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(File.ReadAllText(path, Encoding.UTF8));
+                    if (parsed != null) return parsed;
+                }
+            }
+            catch { }
+            return new Dictionary<string, object>();
+        }
+
+        public static void WriteSettingsFile(Dictionary<string, object> root)
+        {
+            try
+            {
+                var path = SettingsFile();
+                var dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                File.WriteAllText(path, new JavaScriptSerializer().Serialize(root), new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
         public static string RuntimeDir()
         {
             var env = Environment.GetEnvironmentVariable("ATKKPING_ROOT");
@@ -94,7 +175,7 @@ namespace AtkkPingHeroUI
             return RuntimeDir();
         }
 
-        public string Version() { return "1.0.0"; }
+        public string Version() { return "1.2.0"; }
         public void Minimize() { if (form != null) form.WindowState = FormWindowState.Minimized; }
         public void Close() { if (form != null) form.BeginInvoke(new Action(delegate { form.Close(); })); }
         public bool IsMaximized() { return form != null && form.WindowState == FormWindowState.Maximized; }
@@ -132,9 +213,52 @@ namespace AtkkPingHeroUI
 
         public string LocalIp() { return GetLocalIp(); }
 
+        /* ---------------- 权限 ---------------- */
+
+        public static bool IsAdmin()
+        {
+            try
+            {
+                var id = WindowsIdentity.GetCurrent();
+                var p = new WindowsPrincipal(id);
+                return p.IsInRole(WindowsBuiltInRole.Administrator);
+            }
+            catch { return false; }
+        }
+
+        public bool Admin() { return IsAdmin(); }
+
+        public string RelaunchAsAdmin()
+        {
+            try
+            {
+                if (IsAdmin())
+                    return Json(new Dictionary<string, object> { { "ok", false }, { "error", "当前已经是管理员权限。" } });
+                var psi = new ProcessStartInfo(Application.ExecutablePath);
+                psi.UseShellExecute = true;
+                psi.Verb = "runas";
+                Process.Start(psi);
+                if (form != null) form.BeginInvoke(new Action(delegate { form.Close(); }));
+                return Json(new Dictionary<string, object> { { "ok", true } });
+            }
+            catch (Exception ex)
+            {
+                return Json(new Dictionary<string, object> { { "ok", false }, { "error", ex.Message } });
+            }
+        }
+
+        /* ---------------- 配置持久化（保留 window 布局 ui.*） ---------------- */
+
         public string LoadConfig()
         {
-            try { if (File.Exists(settingsPath)) return File.ReadAllText(settingsPath, Encoding.UTF8); } catch { }
+            try
+            {
+                var root = ReadSettingsFile();
+                // window（窗口位置尺寸）由宿主独占维护，不暴露给前端
+                if (root.ContainsKey("window")) root.Remove("window");
+                return json.Serialize(root);
+            }
+            catch { }
             return "{}";
         }
 
@@ -142,10 +266,138 @@ namespace AtkkPingHeroUI
         {
             try
             {
-                Directory.CreateDirectory(Path.GetDirectoryName(settingsPath));
-                File.WriteAllText(settingsPath, configJson, new UTF8Encoding(false));
+                Dictionary<string, object> incoming;
+                try { incoming = json.Deserialize<Dictionary<string, object>>(configJson) ?? new Dictionary<string, object>(); }
+                catch { return; }
+                var root = ReadSettingsFile();
+                object win;
+                root.TryGetValue("window", out win);
+                var merged = new Dictionary<string, object>(incoming);
+                if (win != null) merged["window"] = win;
+                WriteSettingsFile(merged);
             }
             catch { }
+        }
+
+        /* ---------------- 导出 ---------------- */
+
+        private static string CsvCell(string s)
+        {
+            if (s == null) s = "";
+            if (s.IndexOf('"') >= 0) s = s.Replace("\"", "\"\"");
+            if (s.IndexOf(',') >= 0 || s.IndexOf('"') >= 0 || s.IndexOf('\n') >= 0 || s.IndexOf('\r') >= 0)
+                return "\"" + s + "\"";
+            return s;
+        }
+
+        private string AskSavePath(string filter, string fileName)
+        {
+            string path = null;
+            Action ask = delegate
+            {
+                try
+                {
+                    using (var dlg = new SaveFileDialog())
+                    {
+                        dlg.Filter = filter;
+                        dlg.FileName = fileName;
+                        dlg.InitialDirectory = ExeDir();
+                        dlg.OverwritePrompt = true;
+                        dlg.AddExtension = true;
+                        if (dlg.ShowDialog(form) == DialogResult.OK) path = dlg.FileName;
+                    }
+                }
+                catch { }
+            };
+            try
+            {
+                if (form != null && form.InvokeRequired) form.Invoke(ask);
+                else ask();
+            }
+            catch { }
+            return path;
+        }
+
+        private string SafeName(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "result";
+            return string.Join("_", s.Split(Path.GetInvalidFileNameChars()));
+        }
+
+        private static string FormatTs(string format, DateTime d)
+        {
+            if (string.IsNullOrEmpty(format)) format = "yyyy-MM-dd HH:mm:ss.fff";
+            try { return d.ToString(format, CultureInfo.InvariantCulture); }
+            catch { return d.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture); }
+        }
+
+        public string ExportCsv(string tsFormat)
+        {
+            try
+            {
+                List<Dictionary<string, object>> snapshot;
+                lock (recordsLock) snapshot = new List<Dictionary<string, object>>(records);
+                if (snapshot.Count == 0)
+                    return Json(new Dictionary<string, object> { { "ok", false }, { "error", "当前没有可导出的探测结果。" } });
+
+                string first = Convert.ToString(snapshot[0]["host"]);
+                string path = AskSavePath("CSV 文件 (*.csv)|*.csv|所有文件 (*.*)|*.*", "AtkkPing-" + SafeName(first) + "-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + ".csv");
+                if (string.IsNullOrEmpty(path))
+                    return Json(new Dictionary<string, object> { { "ok", false }, { "canceled", true } });
+
+                var sb = new StringBuilder();
+                sb.AppendLine("time,seq,target,address,rtt_ms,ttl,bytes,size,status,category,message");
+                foreach (var r in snapshot)
+                {
+                    object t;
+                    r.TryGetValue("time", out t);
+                    string timeText = t is DateTime ? FormatTs(tsFormat, (DateTime)t) : Convert.ToString(t);
+                    string rtt = r["rtt"] == null ? "" : Convert.ToString(r["rtt"]);
+                    sb.AppendLine(string.Join(",", new string[]
+                    {
+                        CsvCell(timeText),
+                        Convert.ToString(r["seq"]),
+                        CsvCell(Convert.ToString(r["host"])),
+                        CsvCell(Convert.ToString(r["address"])),
+                        CsvCell(rtt),
+                        Convert.ToString(r["ttl"]),
+                        Convert.ToString(r["bytes"]),
+                        Convert.ToString(r["size"]),
+                        Convert.ToString(r["status"]),
+                        CsvCell(Convert.ToString(r["category"])),
+                        CsvCell(Convert.ToString(r["message"]))
+                    }));
+                }
+                File.WriteAllText(path, sb.ToString(), new UTF8Encoding(true));
+                return Json(new Dictionary<string, object> { { "ok", true }, { "path", path }, { "count", snapshot.Count } });
+            }
+            catch (Exception ex)
+            {
+                return Json(new Dictionary<string, object> { { "ok", false }, { "error", ex.Message } });
+            }
+        }
+
+        public string ExportText(string text, string defaultName)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(text))
+                    return Json(new Dictionary<string, object> { { "ok", false }, { "error", "当前没有可导出的输出内容。" } });
+                string path = AskSavePath("文本文件 (*.txt)|*.txt|所有文件 (*.*)|*.*", string.IsNullOrEmpty(defaultName) ? "AtkkPing-output.txt" : defaultName);
+                if (string.IsNullOrEmpty(path))
+                    return Json(new Dictionary<string, object> { { "ok", false }, { "canceled", true } });
+                File.WriteAllText(path, text, new UTF8Encoding(true));
+                return Json(new Dictionary<string, object> { { "ok", true }, { "path", path } });
+            }
+            catch (Exception ex)
+            {
+                return Json(new Dictionary<string, object> { { "ok", false }, { "error", ex.Message } });
+            }
+        }
+
+        private string Json(Dictionary<string, object> d)
+        {
+            return json.Serialize(d);
         }
 
         private void Emit(string type, object payload)
@@ -235,25 +487,445 @@ namespace AtkkPingHeroUI
             Dictionary<string, object> cfg;
             try { cfg = json.Deserialize<Dictionary<string, object>>(configJson) ?? new Dictionary<string, object>(); }
             catch { cfg = new Dictionary<string, object>(); }
-            var err = Validate(cfg);
+            string mode = GetStr(cfg, "mode", "icmp");
+            string err = mode == "icmp" ? Validate(cfg) : ValidateProbe(cfg, mode);
             if (err != null) return json.Serialize(new Dictionary<string, object> { { "ok", false }, { "error", err } });
             stopRequested = true;
             if (worker != null && worker.IsAlive) worker.Join(300);
             stopRequested = false;
-            worker = new Thread(delegate() { RunPing(cfg); });
+            lock (recordsLock) records.Clear();
+            worker = new Thread(delegate()
+            {
+                if (mode == "tcp") RunTcp(cfg);
+                else if (mode == "http" || mode == "https") RunHttp(cfg);
+                else if (mode == "mtr") RunMtr(cfg);
+                else if (mode == "batch") RunBatch(cfg);
+                else RunPing(cfg);
+            });
             worker.IsBackground = true;
             worker.Start();
             return "{\"ok\":true}";
+        }
+
+        public string GetInterfaces()
+        {
+            var list = new List<Dictionary<string, object>>();
+            try
+            {
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                    foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                    {
+                        if (ua.Address.AddressFamily != AddressFamily.InterNetwork) continue;
+                        list.Add(new Dictionary<string, object>
+                        {
+                            { "name", ni.Name }, { "description", ni.Description },
+                            { "ip", ua.Address.ToString() }, { "index", ni.GetIPProperties().GetIPv4Properties() != null ? ni.GetIPProperties().GetIPv4Properties().Index : 0 }
+                        });
+                    }
+                }
+            }
+            catch { }
+            return json.Serialize(list);
+        }
+
+        private static string ValidateProbe(Dictionary<string, object> c, string mode)
+        {
+            if (mode == "batch") return null;
+            if (string.IsNullOrWhiteSpace(GetStr(c, "host", ""))) return "请输入目标主机 IP 地址或主机名。";
+            int interval = GetInt(c, "interval", 1000);
+            if (interval < 50 || interval > 60000) return "探测间隔需在 50 ~ 60000 毫秒之间。";
+            if (mode == "tcp" || mode == "http" || mode == "https")
+            {
+                int port = GetInt(c, "port", mode == "https" ? 443 : 80);
+                if (port < 1 || port > 65535) return "端口需在 1 ~ 65535 之间。";
+            }
+            if (mode == "mtr" && (GetInt(c, "maxHops", 30) < 1 || GetInt(c, "maxHops", 30) > 64)) return "最大跳数需在 1 ~ 64 之间。";
+            return null;
+        }
+
+        private static void SleepWhile(int ms)
+        {
+            var until = Stopwatch.GetTimestamp() + (long)(ms / 1000.0 * Stopwatch.Frequency);
+            while (!StopRequestedStatic && Stopwatch.GetTimestamp() < until) Thread.Sleep(25);
+        }
+
+        private static bool StopRequestedStatic { get { return false; } }
+
+        private static Socket ConnectSocket(string host, int port, int timeout, string sourceIp, out string ip, out int ms, out string error)
+        {
+            ip = ""; ms = 0; error = "";
+            IPAddress addr = null;
+            try
+            {
+                foreach (var a in Dns.GetHostAddresses(host))
+                    if (a.AddressFamily == AddressFamily.InterNetwork) { addr = a; break; }
+                if (addr == null) { error = "域名解析失败（无 IPv4 地址）"; return null; }
+                ip = addr.ToString();
+            }
+            catch (Exception ex) { error = "域名解析失败: " + ex.Message; return null; }
+
+            Socket sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            try
+            {
+                IPAddress src;
+                if (!string.IsNullOrWhiteSpace(sourceIp) && IPAddress.TryParse(sourceIp, out src) && src.AddressFamily == AddressFamily.InterNetwork)
+                    sock.Bind(new IPEndPoint(src, 0));
+                var sw = Stopwatch.StartNew();
+                var task = sock.ConnectAsync(new IPEndPoint(addr, port));
+                bool done = false;
+                try { done = task.Wait(timeout); } catch { done = false; }
+                ms = (int)Math.Min(int.MaxValue, sw.ElapsedMilliseconds);
+                if (!done || !sock.Connected)
+                {
+                    error = task.IsCanceled || task.IsFaulted ? "连接被拒绝或超时" : "连接超时";
+                    try { sock.Close(); } catch { }
+                    sock = null;
+                    return null;
+                }
+                return sock;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                try { sock.Close(); } catch { }
+                return null;
+            }
+        }
+
+        private void EmitProbeStats(int sent, int received, int timeouts, int errors, int min, int max, double sum, DateTime startedAt, string stopText)
+        {
+            double avg = received > 0 ? sum / received : 0;
+            Emit("stats", new Dictionary<string, object>
+            {
+                { "stats", new Dictionary<string, object>
+                    {
+                        { "sent", sent }, { "received", received }, { "timeouts", timeouts }, { "errors", errors },
+                        { "loss", sent > 0 ? (sent - received) * 100.0 / sent : 0.0 },
+                        { "min", received > 0 ? (object)min : null }, { "max", received > 0 ? (object)max : null },
+                        { "avg", received > 0 ? (object)avg : null },
+                        { "start", Ts(startedAt) }, { "elapsed", Elapsed((long)(DateTime.Now - startedAt).TotalMilliseconds) }, { "stop", stopText }
+                    }
+                }
+            });
+        }
+
+        private void RunTcp(Dictionary<string, object> cfg)
+        {
+            string host = GetStr(cfg, "host", "").Trim();
+            int port = GetInt(cfg, "port", 80);
+            int interval = GetInt(cfg, "interval", 1000);
+            int timeout = GetInt(cfg, "timeout", interval);
+            if (timeout < 100) timeout = 100;
+            bool forever = GetBool(cfg, "forever", false);
+            int maxCount = forever ? int.MaxValue : Math.Max(1, GetInt(cfg, "count", 4));
+            string sourceIp = GetStr(cfg, "sourceIp", "");
+            int sent = 0, received = 0, timeouts = 0, errors = 0, min = int.MaxValue, max = 0;
+            double sum = 0;
+            var startedAt = DateTime.Now;
+            Emit("status", new Dictionary<string, object> { { "status", "running" }, { "logPath", "" } });
+            EmitProbeStats(0, 0, 0, 0, 0, 0, 0, startedAt, "--");
+            try
+            {
+                int seq = 0;
+                while (!stopRequested && seq < maxCount)
+                {
+                    seq++;
+                    var sw = Stopwatch.StartNew();
+                    string ip, error; int ms;
+                    var sock = ConnectSocket(host, port, timeout, sourceIp, out ip, out ms, out error);
+                    sent++;
+                    bool ok = sock != null;
+                    string level, line;
+                    if (ok)
+                    {
+                        try { sock.Close(); } catch { }
+                        received++;
+                        if (ms < min) min = ms;
+                        if (ms > max) max = ms;
+                        sum += ms;
+                        level = "reply";
+                        line = string.Format("#{0} TCP 连接成功 {1}:{2} ({3}) 握手耗时 {4}ms{5}", seq, host, port, ip, ms, string.IsNullOrEmpty(sourceIp) ? "" : "  源IP " + sourceIp);
+                    }
+                    else
+                    {
+                        bool to = error.IndexOf("超时") >= 0;
+                        if (to) timeouts++; else errors++;
+                        level = to ? "timeout" : "error";
+                        line = string.Format("#{0} TCP 连接失败 {1}:{2} — {3} ({4}ms)", seq, host, port, error, Math.Min(timeout, (int)sw.ElapsedMilliseconds));
+                    }
+                    Emit("line", new Dictionary<string, object> { { "line", line }, { "level", level }, { "seq", seq }, { "rtt", ok ? (object)ms : null }, { "size", null }, { "tooLate", false } });
+                    EmitProbeStats(sent, received, timeouts, errors, min, max, sum, startedAt, "--");
+                    if (!stopRequested)
+                    {
+                        int rest = interval - (int)sw.ElapsedMilliseconds;
+                        for (int w = 0; w < rest && !stopRequested; w += 25) Thread.Sleep(Math.Min(25, rest - w));
+                    }
+                }
+            }
+            finally
+            {
+                string stopText = Ts(DateTime.Now);
+                EmitProbeStats(sent, received, timeouts, errors, min, max, sum, startedAt, stopText);
+                double avg = received > 0 ? sum / received : 0;
+                Emit("line", new Dictionary<string, object> { { "line", string.Format("=== TCP 探测结束：{0} 次成功 / {1} 次发送，丢包 {2:F2}%，平均握手 {3:F2} ms ===", received, sent, sent > 0 ? (sent - received) * 100.0 / sent : 0, avg) }, { "level", "summary" }, { "seq", null }, { "rtt", null }, { "size", null }, { "tooLate", false } });
+                Emit("status", new Dictionary<string, object> { { "status", "stopped" }, { "reason", stopRequested ? "manual" : "completed" }, { "logPath", "" } });
+            }
+        }
+
+        private void RunHttp(Dictionary<string, object> cfg)
+        {
+            string scheme = GetStr(cfg, "mode", "http") == "https" ? "https" : "http";
+            bool https = scheme == "https";
+            string host = GetStr(cfg, "host", "").Trim();
+            int port = GetInt(cfg, "port", https ? 443 : 80);
+            string path = GetStr(cfg, "path", "/");
+            if (string.IsNullOrEmpty(path)) path = "/";
+            if (!path.StartsWith("/")) path = "/" + path;
+            int interval = GetInt(cfg, "interval", 1000);
+            int timeout = GetInt(cfg, "timeout", Math.Max(interval, 1500));
+            if (timeout < 300) timeout = 300;
+            bool forever = GetBool(cfg, "forever", false);
+            int maxCount = forever ? int.MaxValue : Math.Max(1, GetInt(cfg, "count", 4));
+            string sourceIp = GetStr(cfg, "sourceIp", "");
+            int sent = 0, received = 0, timeouts = 0, errors = 0, min = int.MaxValue, max = 0, lastCode = 0;
+            double sum = 0;
+            var startedAt = DateTime.Now;
+            Emit("status", new Dictionary<string, object> { { "status", "running" }, { "logPath", "" } });
+            EmitProbeStats(0, 0, 0, 0, 0, 0, 0, startedAt, "--");
+            try
+            {
+                int seq = 0;
+                while (!stopRequested && seq < maxCount)
+                {
+                    seq++;
+                    string ip, error; int tcpMs;
+                    Socket sock = ConnectSocket(host, port, timeout, sourceIp, out ip, out tcpMs, out error);
+                    int tlsMs = 0, ttfbMs = 0, totalMs = tcpMs, code = 0, statusLine = 0;
+                    string statusText = "";
+                    bool ok = false;
+                    if (sock == null)
+                    {
+                        Emit("line", new Dictionary<string, object> { { "line", string.Format("#{0} {1} 连接失败 {2}:{3} — {4}", seq, scheme.ToUpperInvariant(), host, port, error) }, { "level", "timeout" }, { "seq", seq }, { "rtt", null }, { "size", null }, { "tooLate", false } });
+                        timeouts++;
+                    }
+                    else
+                    {
+                        Stream stream = null;
+                        try
+                        {
+                            sock.ReceiveTimeout = timeout;
+                            sock.SendTimeout = timeout;
+                            stream = new NetworkStream(sock, true);
+                            if (https)
+                            {
+                                var ssl = new SslStream(stream, false, delegate(object sender, System.Security.Cryptography.X509Certificates.X509Certificate cert, System.Security.Cryptography.X509Certificates.X509Chain chain, SslPolicyErrors errs) { return true; });
+                                var swTls = Stopwatch.StartNew();
+                                var auth = ssl.AuthenticateAsClientAsync(host);
+                                bool tlsOk = false;
+                                try { tlsOk = auth.Wait(timeout); } catch { tlsOk = false; }
+                                tlsMs = (int)swTls.ElapsedMilliseconds;
+                                if (!tlsOk || !ssl.IsAuthenticated) throw new Exception("TLS 握手失败");
+                                stream = ssl;
+                            }
+                            string hostHeader = port == (https ? 443 : 80) ? host : host + ":" + port;
+                            string req = "GET " + path + " HTTP/1.1\r\nHost: " + hostHeader + "\r\nUser-Agent: AtkkPing-HeroUI/1.1\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+                            byte[] reqBytes = Encoding.ASCII.GetBytes(req);
+                            var swReq = Stopwatch.StartNew();
+                            stream.Write(reqBytes, 0, reqBytes.Length);
+                            stream.Flush();
+                            var sb = new MemoryStream();
+                            byte[] one = new byte[1];
+                            bool first = true;
+                            while (sb.Length < 16384)
+                            {
+                                int n = stream.Read(one, 0, 1);
+                                if (n <= 0) break;
+                                if (first) { ttfbMs = (int)swReq.ElapsedMilliseconds; first = false; }
+                                sb.WriteByte(one[0]);
+                                if (sb.Length >= 4)
+                                {
+                                    var arr = sb.ToArray();
+                                    int len = arr.Length;
+                                    if (arr[len - 4] == 13 && arr[len - 3] == 10 && arr[len - 2] == 13 && arr[len - 1] == 10) break;
+                                }
+                            }
+                            totalMs = (int)swReq.ElapsedMilliseconds + tcpMs + tlsMs;
+                            string head = Encoding.ASCII.GetString(sb.ToArray());
+                            string firstLine = head.Split('\n')[0].Trim();
+                            statusText = firstLine;
+                            var parts = firstLine.Split(' ');
+                            if (parts.Length >= 2) int.TryParse(parts[1], out code);
+                            if (code == 0) throw new Exception("未收到有效 HTTP 响应");
+                            ok = true;
+                            received++;
+                            lastCode = code;
+                            if (totalMs < min) min = totalMs;
+                            if (totalMs > max) max = totalMs;
+                            sum += totalMs;
+                            string line = string.Format("#{0} {1} {2}://{3}{4}{5} → {6} | TCP {7}ms{8} | TTFB {9}ms | 总计 {10}ms{11}",
+                                seq, scheme.ToUpperInvariant(), scheme, host, (port == (https ? 443 : 80) ? "" : ":" + port), path, statusText, tcpMs,
+                                https ? string.Format(" | TLS {0}ms", tlsMs) : "", ttfbMs, totalMs,
+                                string.IsNullOrEmpty(sourceIp) ? "" : " | 源IP " + sourceIp);
+                            Emit("line", new Dictionary<string, object> { { "line", line }, { "level", "reply" }, { "seq", seq }, { "rtt", totalMs }, { "size", null }, { "tooLate", false } });
+                        }
+                        catch (Exception ex)
+                        {
+                            errors++;
+                            Emit("line", new Dictionary<string, object> { { "line", string.Format("#{0} {1} 探测失败 {2}:{3}{4} — {5}", seq, scheme.ToUpperInvariant(), host, port, path, ex.Message) }, { "level", "error" }, { "seq", seq }, { "rtt", null }, { "size", null }, { "tooLate", false } });
+                        }
+                        finally
+                        {
+                            try { if (stream != null) stream.Dispose(); } catch { }
+                            try { sock.Close(); } catch { }
+                        }
+                    }
+                    sent++;
+                    EmitProbeStats(sent, received, timeouts, errors, min, max, sum, startedAt, "--");
+                    if (!stopRequested)
+                        for (int w = 0; w < interval && !stopRequested; w += 25) Thread.Sleep(Math.Min(25, interval - w));
+                }
+            }
+            finally
+            {
+                string stopText = Ts(DateTime.Now);
+                EmitProbeStats(sent, received, timeouts, errors, min, max, sum, startedAt, stopText);
+                double avg = received > 0 ? sum / received : 0;
+                Emit("line", new Dictionary<string, object> { { "line", string.Format("=== {0} 探测结束：{1} 次成功 / {2} 次发送，失败 {3} 次，平均总耗时 {4:F2} ms，最后状态码 {5} ===", scheme.ToUpperInvariant(), received, sent, sent - received, avg, lastCode) }, { "level", "summary" }, { "seq", null }, { "rtt", null }, { "size", null }, { "tooLate", false } });
+                Emit("status", new Dictionary<string, object> { { "status", "stopped" }, { "reason", stopRequested ? "manual" : "completed" }, { "logPath", "" } });
+            }
+        }
+
+        private void RunMtr(Dictionary<string, object> cfg)
+        {
+            string host = GetStr(cfg, "host", "").Trim();
+            int maxHops = Math.Max(1, Math.Min(64, GetInt(cfg, "maxHops", 30)));
+            int timeout = Math.Max(200, Math.Min(10000, GetInt(cfg, "timeout", 1000)));
+            int interval = Math.Max(200, GetInt(cfg, "interval", 1000));
+            int cycle = 0;
+            Emit("status", new Dictionary<string, object> { { "status", "running" }, { "logPath", "" } });
+            try
+            {
+                while (!stopRequested)
+                {
+                    cycle++;
+                    for (int hop = 1; hop <= maxHops && !stopRequested; hop++)
+                    {
+                        uint status = 11050, rtt = 0; int rtl = 0, rbytes = 0; string address = "", error = "";
+                        Dictionary<string, object> res = null;
+                        try { res = Echo(host, timeout, (byte)hop, false, 32, out status, out rtt, out rtl, out rbytes, out address, out error); } catch { }
+                        if (res == null) { address = ""; error = error ?? "probe failed"; }
+                        int st = (int)status;
+                        bool reached = st == 0;
+                        bool hopAlive = reached || (st == 11013 && !string.IsNullOrEmpty(address));
+                        Emit("mtr", new Dictionary<string, object>
+                        {
+                            { "cycle", cycle }, { "hop", hop }, { "address", address ?? "" },
+                            { "rtt", hopAlive ? (object)(int)rtt : null }, { "reached", reached }, { "status", st },
+                            { "error", error ?? "" }, { "maxHops", maxHops }
+                        });
+                        if (reached) break;
+                        Thread.Sleep(15);
+                    }
+                    Emit("mtrCycle", new Dictionary<string, object> { { "cycle", cycle } });
+                    for (int w = 0; w < interval && !stopRequested; w += 25) Thread.Sleep(Math.Min(25, interval - w));
+                }
+            }
+            finally
+            {
+                Emit("status", new Dictionary<string, object> { { "status", "stopped" }, { "reason", stopRequested ? "manual" : "completed" }, { "logPath", "" } });
+            }
+        }
+
+        private void RunBatch(Dictionary<string, object> cfg)
+        {
+            var targets = new List<Dictionary<string, object>>();
+            var raw = cfg.ContainsKey("targets") ? cfg["targets"] as System.Collections.IEnumerable : null;
+            if (raw != null)
+            {
+                foreach (var item in raw)
+                {
+                    var t = item as Dictionary<string, object>;
+                    if (t != null && !string.IsNullOrWhiteSpace(GetStr(t, "host", ""))) targets.Add(t);
+                }
+            }
+            int interval = Math.Max(200, GetInt(cfg, "interval", 1000));
+            int timeout = Math.Max(100, GetInt(cfg, "timeout", interval));
+            bool forever = GetBool(cfg, "forever", true);
+            int maxCount = forever ? int.MaxValue : Math.Max(1, GetInt(cfg, "count", 4));
+            int ttl = GetInt(cfg, "ttl", 32);
+            int size = GetInt(cfg, "dataSize", 32);
+            var states = new List<Dictionary<string, object>>();
+            foreach (var t in targets)
+            {
+                states.Add(new Dictionary<string, object>
+                {
+                    { "host", GetStr(t, "host", "").Trim() }, { "note", GetStr(t, "note", "") }, { "group", GetStr(t, "group", "") },
+                    { "sent", 0 }, { "received", 0 }, { "timeouts", 0 }, { "errors", 0 }, { "min", int.MaxValue }, { "max", 0 }, { "sum", 0.0 }, { "last", (int?)null }
+                });
+            }
+            Emit("status", new Dictionary<string, object> { { "status", "running" }, { "logPath", "" } });
+            try
+            {
+                int round = 0;
+                while (!stopRequested && round < maxCount && states.Count > 0)
+                {
+                    round++;
+                    var roundSw = Stopwatch.StartNew();
+                    foreach (var st in states)
+                    {
+                        if (stopRequested) break;
+                        string host = (string)st["host"];
+                        uint status = 11050, rtt = 0; int rtl = 0, rbytes = 0; string address = "", error = "";
+                        Dictionary<string, object> res = null;
+                        try { res = Echo(host, timeout, (byte)ttl, false, size, out status, out rtt, out rtl, out rbytes, out address, out error); } catch { }
+                        bool ok = res != null && GetBool(res, "ok", false);
+                        bool timedOut = res != null && GetBool(res, "timedOut", false);
+                        int sent = (int)st["sent"] + 1; st["sent"] = sent;
+                        if (ok)
+                        {
+                            int r = (int)rtt;
+                            st["received"] = (int)st["received"] + 1;
+                            st["sum"] = (double)st["sum"] + r;
+                            if (r < (int)st["min"]) st["min"] = r;
+                            if (r > (int)st["max"]) st["max"] = r;
+                            st["last"] = r;
+                        }
+                        else if (timedOut) st["timeouts"] = (int)st["timeouts"] + 1;
+                        else st["errors"] = (int)st["errors"] + 1;
+                        int received = (int)st["received"];
+                        Emit("batch", new Dictionary<string, object>
+                        {
+                            { "host", host }, { "note", st["note"] }, { "group", st["group"] },
+                            { "ok", ok }, { "timedOut", timedOut }, { "rtt", ok ? (object)(int)rtt : null },
+                            { "address", address ?? "" }, { "error", error ?? "" }, { "seq", round },
+                            { "sent", sent }, { "received", received }, { "timeouts", st["timeouts"] }, { "errors", st["errors"] },
+                            { "loss", sent > 0 ? (sent - received) * 100.0 / sent : 0.0 },
+                            { "min", received > 0 ? (object)(int)st["min"] : null }, { "max", received > 0 ? (object)(int)st["max"] : null },
+                            { "avg", received > 0 ? (object)((double)st["sum"] / received) : null }, { "last", st["last"] }
+                        });
+                        if (states.Count > 1) Thread.Sleep(15);
+                    }
+                    if (!forever && round >= maxCount) break;
+                    if (!stopRequested)
+                    {
+                        int rest = interval - (int)roundSw.ElapsedMilliseconds;
+                        for (int w = 0; w < rest && !stopRequested; w += 25) Thread.Sleep(Math.Min(25, rest - w));
+                    }
+                }
+            }
+            finally
+            {
+                Emit("status", new Dictionary<string, object> { { "status", "stopped" }, { "reason", stopRequested ? "manual" : "completed" }, { "logPath", "" } });
+            }
         }
 
         private static string Pad(int n, int width) { return n.ToString().PadLeft(width, '0'); }
         private static string Ts(DateTime d)
         {
             return string.Format("{0}/{1}/{2} {3}:{4}:{5}", d.Year, Pad(d.Month, 2), Pad(d.Day, 2), Pad(d.Hour, 2), Pad(d.Minute, 2), Pad(d.Second, 2));
-        }
-        private static string ShortTs(DateTime d)
-        {
-            return string.Format("{0}/{1} {2}:{3}:{4}", Pad(d.Month, 2), Pad(d.Day, 2), Pad(d.Hour, 2), Pad(d.Minute, 2), Pad(d.Second, 2));
         }
         private static string Duration(long ms)
         {
@@ -290,9 +962,35 @@ namespace AtkkPingHeroUI
                 case 11017: return "Option too big.";
                 case 11018: return "Bad destination.";
                 case 11032: return "Negotiating IP security.";
+                case 11041: return "Host unreachable.";
                 case 11050: return "General failure.";
                 default: return "Unknown error code= " + code;
             }
+        }
+
+        /// <summary>把 Windows ICMP 状态码归类成可读中文原因（v1.1 P0）</summary>
+        private static void Classify(bool ok, bool timedOut, bool resolveFail, bool permFail, uint status, string raw, out string category, out string text)
+        {
+            if (ok) { category = "ok"; text = ""; return; }
+            if (resolveFail) { category = "resolve"; text = "无法解析目标主机"; return; }
+            if (permFail || status == 5u) { category = "permission"; text = "权限不足：需要以管理员身份运行"; return; }
+            if (timedOut || status == 11010u) { category = "timeout"; text = "请求超时"; return; }
+            switch (status)
+            {
+                case 11002u: category = "unreachable"; text = "目标网络不可达"; return;
+                case 11003u: category = "unreachable"; text = "目标主机不可达"; return;
+                case 11004u: category = "unreachable"; text = "目标协议不可达"; return;
+                case 11005u: category = "unreachable"; text = "目标端口不可达"; return;
+                case 11018u: category = "unreachable"; text = "目标地址无效"; return;
+                case 11041u: category = "unreachable"; text = "目标主机不可达（路由返回）"; return;
+                case 11013u: category = "ttl"; text = "TTL 传输中过期（路由跳数超限）"; return;
+                case 11014u: category = "ttl"; text = "TTL 重组超时"; return;
+                case 11009u: category = "filtered"; text = "数据包过大（DF 已置位，需要分段）"; return;
+                case 11015u: category = "other"; text = "参数问题（路由返回 ICMP 参数错误）"; return;
+                case 11050u: category = "other"; text = "一般性故障（可能被防火墙过滤）"; return;
+            }
+            category = "other";
+            text = string.IsNullOrEmpty(raw) ? "未知错误 (code=" + status + ")" : raw;
         }
 
         private static string CallHelper(Dictionary<string, object> req)
@@ -325,95 +1023,194 @@ namespace AtkkPingHeroUI
             }
         }
 
-        private static Dictionary<string, object> EchoDirect(string host, int timeout, byte ttl, bool df, int size, out uint status, out uint rtt, out int replyTtl, out int replyBytes, out string address, out string error)
+        private static string DbgFile()
         {
-            status = 11003; rtt = 0; replyTtl = 0; replyBytes = 0; address = ""; error = "";
-            uint dest;
+            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AtkkPingHeroUI");
+            try { if (!Directory.Exists(dir)) Directory.CreateDirectory(dir); } catch { }
+            return Path.Combine(dir, "echo_debug.log");
+        }
+
+        private static bool TryResolve(string host, out IPAddress ip)
+        {
+            ip = null;
+            IPAddress parsed;
+            if (IPAddress.TryParse(host, out parsed)) { ip = parsed; return true; }
             try
             {
                 var ips = Dns.GetHostAddresses(host);
+                if (ips == null || ips.Length == 0) return false;
                 var ipv4 = ips.FirstOrDefault(i => i.AddressFamily == AddressFamily.InterNetwork);
-                if (ipv4 == null) { error = "无法解析目标主机 " + host + " (code=11003)"; return null; }
-                dest = BitConverter.ToUInt32(ipv4.GetAddressBytes(), 0);
+                ip = ipv4 != null ? ipv4 : ips[0];
+                return ip != null;
             }
-            catch { error = "无法解析目标主机 " + host + " (code=11003)"; return null; }
-
-            IntPtr icmp = IcmpNative.IcmpCreateFile();
-            if (icmp == IntPtr.Zero || icmp == new IntPtr(-1)) { error = "IcmpCreateFile failed"; return null; }
-            int replySize = Marshal.SizeOf(typeof(ICMP_ECHO_REPLY)) + 8 + size;
-            IntPtr req = Marshal.AllocHGlobal(Math.Max(1, size));
-            IntPtr replyBuf = Marshal.AllocHGlobal(replySize);
-            try
-            {
-                if (size > 0)
-                {
-                    var buf = new byte[size];
-                    const string chars = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-                    for (int i = 0; i < size; i++) buf[i] = (byte)chars[i % chars.Length];
-                    Marshal.Copy(buf, 0, req, size);
-                }
-                var opt = new IP_OPTION_INFORMATION { Ttl = ttl, Tos = 0, Flags = (byte)(df ? 2 : 0), OptionsSize = 0, OptionsData = IntPtr.Zero };
-                uint count = IcmpNative.IcmpSendEcho(icmp, dest, req, (ushort)size, ref opt, replyBuf, (uint)replySize, (uint)timeout);
-                if (count > 0)
-                {
-                    var rep = (ICMP_ECHO_REPLY)Marshal.PtrToStructure(replyBuf, typeof(ICMP_ECHO_REPLY));
-                    status = rep.Status; rtt = rep.RoundTripTime; replyTtl = rep.Options.Ttl; replyBytes = rep.DataSize;
-                    address = string.Join(".", BitConverter.GetBytes(rep.Address).Select(b => b.ToString()));
-                    error = StatusText(status);
-                    return new Dictionary<string, object> { { "ok", status == 0 }, { "timedOut", status == 11010 }, { "status", status }, { "error", error }, { "size", size } };
-                }
-                status = (uint)Marshal.GetLastWin32Error();
-                error = status == 5 ? "系统拒绝了当前进程的 ICMP 请求" : "IcmpSendEcho failed (code=" + status + ")";
-                return new Dictionary<string, object> { { "ok", false }, { "timedOut", false }, { "status", status }, { "error", error }, { "size", size } };
-            }
-            finally
-            {
-                Marshal.FreeHGlobal(replyBuf);
-                Marshal.FreeHGlobal(req);
-                IcmpNative.IcmpCloseHandle(icmp);
-            }
+            catch { return false; }
         }
 
+        private static Dictionary<string, object> EchoResult(bool ok, bool timedOut, bool resolveFail, bool permissionFail, uint status, string error, int size)
+        {
+            return new Dictionary<string, object>
+            {
+                { "ok", ok }, { "timedOut", timedOut }, { "resolveFail", resolveFail },
+                { "permissionFail", permissionFail }, { "status", status }, { "error", error }, { "size", size }
+            };
+        }
+
+        /// <summary>
+        /// 单次 ICMP Echo。使用 System.Net.NetworkInformation.Ping（内部走 ICMP 服务），
+        /// 非管理员权限下同样可用；不再依赖 ICMP.dll 的 Raw Socket 路径。
+        /// </summary>
         private static Dictionary<string, object> Echo(string host, int timeout, byte ttl, bool df, int size, out uint status, out uint rtt, out int replyTtl, out int replyBytes, out string address, out string error)
         {
-            uint s2 = 11003, r2 = 0; int t2 = 0, b2 = 0; string a2 = "", e2 = "";
-            var direct = EchoDirect(host, timeout, ttl, df, size, out status, out rtt, out replyTtl, out replyBytes, out address, out error);
-            if (direct != null && GetBool(direct, "ok", false)) return direct;
+            status = 11050; rtt = 0; replyTtl = 0; replyBytes = 0; address = ""; error = "";
+            try { File.AppendAllText(DbgFile(), DateTime.Now.ToString("HH:mm:ss.fff") + " ENTER host=" + host + " size=" + size + "\r\n"); } catch { }
 
-            var req = new Dictionary<string, object>
+            IPAddress ip;
+            if (!TryResolve(host, out ip))
             {
-                { "cmd", "ping" }, { "host", host }, { "timeout", timeout },
-                { "ttl", (int)ttl }, { "df", df }, { "size", size }
-            };
-            var js = new JavaScriptSerializer();
-            string line = CallHelper(req);
-            if (!string.IsNullOrEmpty(line))
+                status = 11003;
+                error = "无法解析目标主机 " + host;
+                return EchoResult(false, false, true, false, status, error, size);
+            }
+            address = ip.ToString();
+
+            int payloadSize = Math.Max(0, Math.Min(65500, size));
+            byte[] payload = new byte[payloadSize];
+            for (int i = 0; i < payloadSize; i++) payload[i] = (byte)(97 + (i % 26));
+
+            try
+            {
+                using (Ping ping = new Ping())
+                {
+                    var opt = new PingOptions(ttl < 1 ? (byte)1 : ttl, df);
+                    PingReply reply = ping.Send(ip, Math.Max(1, timeout), payload, opt);
+                    try
+                    {
+                        int w32 = Marshal.GetLastWin32Error();
+                        File.AppendAllText(DbgFile(),
+                            DateTime.Now.ToString("HH:mm:ss.fff") + " ip=" + ip + " status=" + reply.Status + " win32=" + w32 + "\r\n");
+                    }
+                    catch { }
+                    if (reply == null)
+                    {
+                        status = 11050; error = "无响应";
+                        return EchoResult(false, false, false, false, status, error, size);
+                    }
+                    replyBytes = payloadSize;
+                    switch (reply.Status)
+                    {
+                        case IPStatus.Success:
+                            status = 0;
+                            rtt = (uint)reply.RoundtripTime;
+                            if (reply.Options != null) replyTtl = reply.Options.Ttl;
+                            if (reply.Address != null) address = reply.Address.ToString();
+                            error = "";
+                            return EchoResult(true, false, false, false, 0, "", size);
+                        case IPStatus.TimedOut: status = 11010; error = "请求超时"; break;
+                        case IPStatus.DestinationNetworkUnreachable: status = 11002; error = "目标网络不可达"; break;
+                        case IPStatus.DestinationHostUnreachable: status = 11003; error = "目标主机不可达"; break;
+                        case IPStatus.DestinationProtocolUnreachable: status = 11004; error = "目标协议不可达"; break;
+                        case IPStatus.DestinationPortUnreachable: status = 11005; error = "目标端口不可达"; break;
+                        case IPStatus.BadDestination: status = 11018; error = "目标地址无效"; break;
+                        case IPStatus.TtlExpired: status = 11013; error = "TTL 传输中过期（路由跳数超限）"; break;
+                        case IPStatus.TtlReassemblyTimeExceeded: status = 11014; error = "TTL 重组超时"; break;
+                        case IPStatus.PacketTooBig: status = 11009; error = "数据包过大（DF 已置位，需要分段）"; break;
+                        case IPStatus.ParameterProblem: status = 11015; error = "参数问题"; break;
+                        default: status = 11050; error = "一般性故障（" + reply.Status + "）"; break;
+                    }
+                    bool to = status == 11010;
+                    return EchoResult(false, to, false, false, status, error, size);
+                }
+            }
+            catch (SocketException se)
             {
                 try
                 {
-                    var res = js.Deserialize<Dictionary<string, object>>(line);
-                    if (res != null)
-                    {
-                        bool ok = GetBool(res, "ok", false);
-                        bool timedOut = GetBool(res, "timedOut", false);
-                        if (ok || timedOut)
-                        {
-                            status = (uint)GetInt(res, "status", 11050);
-                            rtt = (uint)GetInt(res, "rtt", 0);
-                            replyTtl = GetInt(res, "ttl", 0);
-                            replyBytes = GetInt(res, "bytes", 0);
-                            address = GetStr(res, "address", "");
-                            error = GetStr(res, "error", "");
-                            res["size"] = size;
-                            return res;
-                        }
-                    }
+                    File.AppendAllText(DbgFile(),
+                        DateTime.Now.ToString("HH:mm:ss.fff") + " SE " + se.SocketErrorCode + "(" + se.ErrorCode + "): " + se.Message + "\r\n");
                 }
                 catch { }
+                if (se.SocketErrorCode == SocketError.AccessDenied)
+                {
+                    status = 5; error = "权限不足：系统拒绝了 ICMP 请求，可尝试以管理员身份运行";
+                    return EchoResult(false, false, false, true, 5, error, size);
+                }
+                status = 11050; error = "网络错误：" + se.Message;
+                return EchoResult(false, false, false, false, status, error, size);
             }
-            if (direct != null) return direct;
-            error = error ?? "";
-            return new Dictionary<string, object> { { "ok", false }, { "timedOut", false }, { "status", status }, { "error", error }, { "size", size } };
+            catch (Exception ex)
+            {
+                try
+                {
+                    File.AppendAllText(DbgFile(),
+                        DateTime.Now.ToString("HH:mm:ss.fff") + " EX " + ex.GetType().FullName + ": " + ex.Message + "\r\n");
+                }
+                catch { }
+                status = 11050; error = "探测失败：" + ex.Message;
+                return EchoResult(false, false, false, false, status, error, size);
+            }
+        }
+
+        /* ---------------- 统计计算 ---------------- */
+
+        private static object PercentileOf(List<int> sorted, double p)
+        {
+            if (sorted.Count == 0) return null;
+            if (sorted.Count == 1) return (double)sorted[0];
+            double idx = (sorted.Count - 1) * p;
+            int lo = (int)Math.Floor(idx);
+            int hi = (int)Math.Ceiling(idx);
+            if (lo == hi) return (double)sorted[lo];
+            double v = sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
+            return Math.Round(v, 2);
+        }
+
+        private static void Recompute(RunState st)
+        {
+            if (st.Window.Count == 0)
+            {
+                st.StdDev = null; st.P50 = null; st.P90 = null; st.P95 = null; st.P99 = null;
+                return;
+            }
+            var sorted = new List<int>(st.Window);
+            sorted.Sort();
+            st.P50 = PercentileOf(sorted, 0.50);
+            st.P90 = PercentileOf(sorted, 0.90);
+            st.P95 = PercentileOf(sorted, 0.95);
+            st.P99 = PercentileOf(sorted, 0.99);
+
+            double mean = 0;
+            foreach (int v in st.Window) mean += v;
+            mean /= st.Window.Count;
+            double acc = 0;
+            foreach (int v in st.Window) acc += (v - mean) * (v - mean);
+            st.StdDev = Math.Sqrt(acc / st.Window.Count);
+        }
+
+        private Dictionary<string, object> ComposeStats(RunState st, string stopText)
+        {
+            var d = new Dictionary<string, object>();
+            d["sent"] = st.Sent;
+            d["received"] = st.Received;
+            d["timeouts"] = st.Timeouts;
+            d["errors"] = st.Errors;
+            d["loss"] = st.Sent > 0 ? (st.Sent - st.Received) * 100.0 / st.Sent : 0.0;
+            d["min"] = st.Received > 0 ? (object)st.Min : null;
+            d["max"] = st.Received > 0 ? (object)st.Max : null;
+            d["avg"] = st.Received > 0 ? (object)Math.Round(st.Avg, 2) : null;
+            d["jitter"] = st.JitterCount > 0 ? (object)Math.Round(st.JitterSum / st.JitterCount, 2) : null;
+            d["stddev"] = st.StdDev.HasValue ? (object)Math.Round(st.StdDev.Value, 2) : null;
+            d["p50"] = st.P50; d["p90"] = st.P90; d["p95"] = st.P95; d["p99"] = st.P99;
+            d["categories"] = new Dictionary<string, object>
+            {
+                { "timeouts", st.Timeouts }, { "unreachable", st.ErrUnreachable }, { "ttl", st.ErrTtl },
+                { "filtered", st.ErrFiltered }, { "resolve", st.ErrResolve }, { "permission", st.ErrPermission },
+                { "other", st.ErrOther }
+            };
+            d["start"] = Ts(st.StartedAt);
+            d["elapsed"] = Elapsed((long)(DateTime.Now - st.StartedAt).TotalMilliseconds);
+            d["stop"] = stopText;
+            d["sampleWindow"] = st.Window.Count;
+            return d;
         }
 
         private void RunPing(Dictionary<string, object> cfg)
@@ -435,6 +1232,8 @@ namespace AtkkPingHeroUI
             bool recordTooLate = GetBool(logSettings, "recordTooLate", false);
             int overPct = GetInt(logSettings, "overAveragePct", 50);
             bool logFileEnabled = logEnabled && GetBool(logSettings, "enabled", true);
+            string tsFormat = GetStr(logSettings, "timestampFormat", "yyyy-MM-dd HH:mm:ss.fff");
+            if (string.IsNullOrEmpty(tsFormat)) tsFormat = "yyyy-MM-dd HH:mm:ss.fff";
             string mode = GetStr(cfg, "dataSizeMode", "fixed");
             int fixedSize = GetInt(cfg, "dataSize", 32);
             int rangeFrom = GetInt(cfg, "rangeFrom", 0);
@@ -453,7 +1252,7 @@ namespace AtkkPingHeroUI
                     Func<string, string> safe = delegate(string s) { return string.Join("_", s.Split(Path.GetInvalidFileNameChars())); };
                     logPath = Path.Combine(ExeDir(), stamp + "from" + safe(GetLocalIp()) + "to" + safe(host) + ".txt");
                     log = new StreamWriter(new FileStream(logPath, FileMode.Append, FileAccess.Write, FileShare.Read), new UTF8Encoding(false));
-                    log.WriteLine(Ts(now) + " ");
+                    log.WriteLine(FormatTs(tsFormat, now) + " ");
                     log.WriteLine("---- 本文件由 AtkkPing.exe 创建 -----");
                     log.WriteLine("Ping from " + GetLocalIp() + " to " + host);
                     log.WriteLine("==============================================================================");
@@ -461,42 +1260,44 @@ namespace AtkkPingHeroUI
                 }
                 catch
                 {
-                    Emit("line", new Dictionary<string, object> { { "line", "Cannot create log file.  Log mode is going to DISABLE automatically." }, { "level", "warn" }, { "seq", null }, { "rtt", null }, { "size", null } });
+                    Emit("line", new Dictionary<string, object> { { "line", "Cannot create log file.  Log mode is going to DISABLE automatically." }, { "level", "warn" }, { "category", "other" }, { "seq", null }, { "rtt", null }, { "size", null } });
                     log = null;
                 }
             }
 
-            int sent = 0, received = 0, timeouts = 0, errors = 0, consecutiveTimeouts = 0, totalTimeouts = 0;
-            int min = int.MaxValue, max = 0;
-            double sum = 0, avg = 0;
-            var startedAt = DateTime.Now;
+            var st = new RunState();
+            st.Reset(DateTime.Now);
+            int consecutiveTimeouts = 0, totalTimeouts = 0;
+            bool permissionAlerted = false;
             string stopReason = "completed";
 
-            Action<string, string, int?, int?, int?, bool> pushLine = delegate(string line, string level, int? seq, int? rtt, int? size, bool tooLate)
+            Action<string, string, string, int?, int?, int?, bool> pushLine = delegate(string line, string level, string category, int? seq, int? rtt, int? size, bool tooLate)
             {
-                Emit("line", new Dictionary<string, object> { { "line", line }, { "level", level }, { "seq", seq }, { "rtt", rtt }, { "size", size }, { "tooLate", tooLate } });
-            };
-            Action pushStats = delegate
-            {
-                var stats = new Dictionary<string, object>
+                Emit("line", new Dictionary<string, object>
                 {
-                    { "sent", sent }, { "received", received }, { "timeouts", timeouts }, { "errors", errors },
-                    { "loss", sent > 0 ? (sent - received) * 100.0 / sent : 0.0 },
-                    { "min", received > 0 ? (object)min : null }, { "max", received > 0 ? (object)max : null },
-                    { "avg", received > 0 ? (object)avg : null },
-                    { "start", Ts(startedAt) }, { "elapsed", Elapsed((long)(DateTime.Now - startedAt).TotalMilliseconds) }, { "stop", "--" }
-                };
-                Emit("stats", new Dictionary<string, object> { { "stats", stats } });
+                    { "line", line }, { "level", level }, { "category", category },
+                    { "seq", seq }, { "rtt", rtt }, { "size", size }, { "tooLate", tooLate }
+                });
             };
+            Action pushStats = delegate { Emit("stats", new Dictionary<string, object> { { "stats", ComposeStats(st, "--") } }); };
             Action<string> writeLog = delegate(string line)
             {
-                if (log != null) { log.WriteLine(ShortTs(DateTime.Now) + " " + line); log.Flush(); }
+                if (log != null) { log.WriteLine(FormatTs(tsFormat, DateTime.Now) + " " + line); log.Flush(); }
+            };
+            Action<Dictionary<string, object>> addRecord = delegate(Dictionary<string, object> rec)
+            {
+                lock (recordsLock)
+                {
+                    records.Add(rec);
+                    if (records.Count > RecordCap) records.RemoveRange(0, records.Count - RecordCap);
+                }
             };
 
             Emit("status", new Dictionary<string, object> { { "status", "running" }, { "logPath", logPath } });
+            Emit("env", new Dictionary<string, object> { { "isAdmin", IsAdmin() } });
             pushStats();
             string header = string.Format("Ping to {0} with {1} bytes of data and {2} of TTL:", host, fixedSize, ttl);
-            pushLine(header, "header", null, null, null, false);
+            pushLine(header, "header", "ok", null, null, null, false);
             if (log != null) log.WriteLine("        " + header);
 
             try
@@ -519,48 +1320,79 @@ namespace AtkkPingHeroUI
                     long t0 = Stopwatch.GetTimestamp();
                     uint status; uint rtt; int replyTtl; int replyBytes; string address; string error;
                     var res = Echo(host, timeout, ttl, df, size, out status, out rtt, out replyTtl, out replyBytes, out address, out error);
-                    sent++;
+                    st.Sent++;
                     bool ok = GetBool(res, "ok", false);
                     bool timedOut = GetBool(res, "timedOut", false);
+                    bool resolveFail = GetBool(res, "resolveFail", false);
+                    bool permFail = GetBool(res, "permissionFail", false);
+                    string category, text;
+                    Classify(ok, timedOut, resolveFail, permFail, status, error, out category, out text);
 
                     if (ok)
                     {
                         int r = (int)rtt;
-                        received++;
-                        sum += r;
-                        if (r < min) min = r;
-                        if (r > max) max = r;
-                        avg = sum / received;
+                        st.AddSample(r);
                         consecutiveTimeouts = 0;
+                        if (st.Sent % 5 == 0 || st.Received <= 5) Recompute(st);
+
                         string rttText = r < 1 ? "time<1ms" : "time=" + r + "ms";
-                        bool tooLate = recordTooLate && avg > 0 && r > avg * (1 + overPct / 100.0);
-                        bool isMin = r == min;
-                        bool isMax = r == max && received > 1;
+                        bool tooLate = recordTooLate && st.Avg > 0 && r > st.Avg * (1 + overPct / 100.0);
+                        bool isMin = r == st.Min;
+                        bool isMax = r == st.Max && st.Received > 1;
                         string line = string.Format("#{0} Reply {1} bytes from {2}: {3} TTL={4}", seq, replyBytes, address, rttText, replyTtl);
-                        if (tooLate) line += " (" + avg.ToString("F2") + "ms 平均值 的超额)";
-                        pushLine(line, tooLate ? "latelate" : "reply", seq, r, size, tooLate);
+                        if (tooLate) line += " (" + st.Avg.ToString("F2") + "ms 平均值 的超额)";
+                        pushLine(line, tooLate ? "latelate" : "reply", "ok", seq, r, size, tooLate);
+                        addRecord(new Dictionary<string, object>
+                        {
+                            { "time", DateTime.Now }, { "seq", seq }, { "host", host }, { "address", address },
+                            { "rtt", r }, { "ttl", replyTtl }, { "bytes", replyBytes }, { "size", size },
+                            { "status", 0 }, { "category", "ok" }, { "message", "Reply" }
+                        });
                         if (log != null)
                         {
                             string tag = tooLate ? "TooLate " : isMin ? "PingMin " : isMax ? "PingMax " : "";
-                            string full = tag + string.Format("#{0} Reply {1} bytes from {2}: {3} TTL={4}, ave={5:F2}ms", seq, replyBytes, address, rttText, replyTtl, avg);
+                            string full = tag + string.Format("#{0} Reply {1} bytes from {2}: {3} TTL={4}, ave={5:F2}ms", seq, replyBytes, address, rttText, replyTtl, st.Avg);
                             if (logMode == "full") writeLog(full);
                             else if (logMode == "small" && (isMin || isMax || tooLate)) writeLog(full);
                         }
                     }
-                    else if (timedOut)
-                    {
-                        timeouts++; totalTimeouts++; consecutiveTimeouts++;
-                        string line = string.Format("    #{0} timed out ({1}ms)", seq, timeout);
-                        pushLine(line, "timeout", seq, null, size, false);
-                        if (log != null && (logMode == "full" || logMode == "error")) writeLog(line);
-                    }
                     else
                     {
-                        errors++; consecutiveTimeouts = 0;
-                        string line = string.Format("#{0} *****({1} bytes) {2}", seq, size, error);
-                        pushLine(line, "error", seq, null, size, false);
-                        if (log != null) writeLog(line);
-                        if (stopOnError) { stopReason = "error"; break; }
+                        string line;
+                        if (category == "timeout")
+                        {
+                            st.Timeouts++; totalTimeouts++; consecutiveTimeouts++;
+                            line = string.Format("    #{0} {1} ({2}ms)", seq, text, timeout);
+                        }
+                        else
+                        {
+                            st.Errors++;
+                            consecutiveTimeouts = 0;
+                            switch (category)
+                            {
+                                case "unreachable": st.ErrUnreachable++; break;
+                                case "ttl": st.ErrTtl++; break;
+                                case "filtered": st.ErrFiltered++; break;
+                                case "resolve": st.ErrResolve++; break;
+                                case "permission": st.ErrPermission++; break;
+                                default: st.ErrOther++; break;
+                            }
+                            line = string.Format("#{0} {1} ({2} bytes)", seq, text, size);
+                        }
+                        pushLine(line, category == "timeout" ? "timeout" : "error", category, seq, null, size, false);
+                        addRecord(new Dictionary<string, object>
+                        {
+                            { "time", DateTime.Now }, { "seq", seq }, { "host", host }, { "address", address },
+                            { "rtt", null }, { "ttl", 0 }, { "bytes", 0 }, { "size", size },
+                            { "status", status }, { "category", category }, { "message", text }
+                        });
+                        if (log != null && (logMode == "full" || logMode == "error" || category == "timeout")) writeLog(line);
+                        if (category == "permission" && !permissionAlerted)
+                        {
+                            permissionAlerted = true;
+                            Emit("permission", new Dictionary<string, object> { { "message", text }, { "isAdmin", IsAdmin() } });
+                        }
+                        if (stopOnError && category != "timeout") { stopReason = "error"; break; }
                     }
 
                     pushStats();
@@ -571,7 +1403,7 @@ namespace AtkkPingHeroUI
                         bool hit = GetStr(stopOn, "mode", "total") == "consecutive" ? consecutiveTimeouts >= target : totalTimeouts >= target;
                         if (hit) { stopReason = "timeout-stop"; break; }
                     }
-                    if (GetBool(stopAfter, "enabled", false) && (DateTime.Now - startedAt).TotalSeconds >= GetInt(stopAfter, "seconds", 4))
+                    if (GetBool(stopAfter, "enabled", false) && (DateTime.Now - st.StartedAt).TotalSeconds >= GetInt(stopAfter, "seconds", 4))
                     {
                         stopReason = "time-stop"; break;
                     }
@@ -592,37 +1424,32 @@ namespace AtkkPingHeroUI
             finally
             {
                 var stoppedAt = DateTime.Now;
-                long elapsedMs = (long)(stoppedAt - startedAt).TotalMilliseconds;
-                double loss = sent > 0 ? (sent - received) * 100.0 / sent : 0;
-                Emit("stats", new Dictionary<string, object>
-                {
-                    { "stats", new Dictionary<string, object>
-                        {
-                            { "sent", sent }, { "received", received }, { "timeouts", timeouts }, { "errors", errors },
-                            { "loss", loss }, { "min", received > 0 ? (object)min : null }, { "max", received > 0 ? (object)max : null },
-                            { "avg", received > 0 ? (object)avg : null }, { "start", Ts(startedAt) },
-                            { "elapsed", Elapsed(elapsedMs) }, { "stop", Ts(stoppedAt) }
-                        }
-                    }
-                });
-                string summary = string.Format("=== {0} 有效发送,   {1} 接收,     {2:F2}% 丢失, {3:F2}ms 平均值  ===", sent, received, loss, avg);
-                pushLine(summary, "summary", null, null, null, false);
+                long elapsedMs = (long)(stoppedAt - st.StartedAt).TotalMilliseconds;
+                double loss = st.Sent > 0 ? (st.Sent - st.Received) * 100.0 / st.Sent : 0;
+                Recompute(st);
+                Emit("stats", new Dictionary<string, object> { { "stats", ComposeStats(st, Ts(stoppedAt)) } });
+
+                string summary = string.Format("=== {0} 有效发送,   {1} 接收,     {2:F2}% 丢失, {3:F2}ms 平均值  ===", st.Sent, st.Received, loss, st.Avg);
+                pushLine(summary, "summary", "ok", null, null, null, false);
                 if (log != null)
                 {
                     log.WriteLine();
-                    log.WriteLine(ShortTs(stoppedAt) + "         " + summary);
+                    log.WriteLine(FormatTs(tsFormat, stoppedAt) + "         " + summary);
                     log.WriteLine("--- 结果 & 统计信息 ------------------------------------------------------");
-                    log.WriteLine("开始时间:  " + Ts(startedAt));
+                    log.WriteLine("开始时间:  " + Ts(st.StartedAt));
                     log.WriteLine("经过时间:            " + Duration(elapsedMs));
                     log.WriteLine("结束时间:  " + Ts(stoppedAt));
                     log.WriteLine("----------------");
-                    log.WriteLine("    " + sent + " 总计发送  ");
-                    log.WriteLine("    " + errors + " 无效接收 (除了超时的其它错误)                ");
+                    log.WriteLine("    " + st.Sent + " 总计发送  ");
+                    log.WriteLine("    " + st.Errors + " 无效接收 (除了超时的其它错误)                ");
+                    log.WriteLine("        └ 不可达 " + st.ErrUnreachable + " / TTL过期 " + st.ErrTtl + " / 被过滤 " + st.ErrFiltered + " / 解析失败 " + st.ErrResolve + " / 权限 " + st.ErrPermission + " / 其它 " + st.ErrOther);
                     log.WriteLine("----------------");
-                    log.WriteLine("    " + sent + " 有效发送  ");
-                    log.WriteLine("    " + received + " 有效接收      ");
-                    log.WriteLine("    " + timeouts + " timed out (" + loss.ToString("F2") + "% 丢失)");
-                    log.WriteLine("Ping 最小值  " + (min == int.MaxValue ? 0 : min) + "ms, 最大值  " + max + "ms, 平均值  " + avg.ToString("F2") + "ms");
+                    log.WriteLine("    " + st.Sent + " 有效发送  ");
+                    log.WriteLine("    " + st.Received + " 有效接收      ");
+                    log.WriteLine("    " + st.Timeouts + " timed out (" + loss.ToString("F2") + "% 丢失)");
+                    log.WriteLine("Ping 最小值  " + (st.Min == int.MaxValue ? 0 : st.Min) + "ms, 最大值  " + st.Max + "ms, 平均值  " + st.Avg.ToString("F2") + "ms");
+                    log.WriteLine("抖动  " + (st.JitterCount > 0 ? (st.JitterSum / st.JitterCount).ToString("F2") : "-") + "ms, 标准差  " + (st.StdDev.HasValue ? st.StdDev.Value.ToString("F2") : "-") + "ms");
+                    log.WriteLine("P50 " + (st.P50 ?? (object)"-") + "ms, P90 " + (st.P90 ?? (object)"-") + "ms, P95 " + (st.P95 ?? (object)"-") + "ms, P99 " + (st.P99 ?? (object)"-") + "ms");
                     log.WriteLine("==============================================================================");
                     log.Dispose();
                 }
@@ -642,19 +1469,26 @@ namespace AtkkPingHeroUI
             Text = "AtkkPing HeroUI";
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.CenterScreen;
-            Size = new Size(600, 960);
-            MinimumSize = new Size(600, 960);
-            MaximumSize = new Size(600, 960);
+            Size = new Size(1180, 800);
+            MinimumSize = new Size(960, 620);
             BackColor = Color.FromArgb(242, 245, 250);
             ForeColor = Color.FromArgb(15, 23, 42);
             ShowIcon = true;
+            DoubleBuffered = true;
             var iconPath = Path.Combine(PingBridge.RuntimeDir(), "app.ico");
             if (File.Exists(iconPath)) Icon = new Icon(iconPath);
             wwwRoot = Path.Combine(PingBridge.RuntimeDir(), "wwwroot");
             bridge = new PingBridge(this);
             WebView = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.FromArgb(242, 245, 250) };
             Controls.Add(WebView);
-            Load += (s, e) => ApplyWindowShape();
+            Load += (s, e) => ApplySavedBounds();
+            bool lastMaximized = false;
+            Resize += (s, e) =>
+            {
+                bool max = WindowState == FormWindowState.Maximized;
+                ApplyWindowShape(max);
+                if (max != lastMaximized) { lastMaximized = max; bridge.NotifyMaximized(max); }
+            };
             Load += async (s, e) =>
             {
                 try
@@ -690,10 +1524,63 @@ namespace AtkkPingHeroUI
                     MessageBox.Show("WebView2 初始化失败: " + ex.Message, "AtkkPing HeroUI");
                 }
             };
-            FormClosing += (s, e) => { try { bridge.Dispose(); } catch { } };
+            FormClosing += (s, e) => { try { bridge.Dispose(); } catch { } SaveBounds(); };
         }
 
-        private void ApplyWindowShape()
+        private void ApplySavedBounds()
+        {
+            try
+            {
+                var root = PingBridge.ReadSettingsFile();
+                object uiObj;
+                if (!root.TryGetValue("window", out uiObj)) return;
+                var ui = uiObj as Dictionary<string, object>;
+                if (ui == null) return;
+                int x = GetInt(ui, "x", int.MinValue), y = GetInt(ui, "y", int.MinValue);
+                int w = GetInt(ui, "w", 1180), h = GetInt(ui, "h", 800);
+                bool max = GetBool(ui, "max", false);
+                if (w < MinimumSize.Width || h < MinimumSize.Height) return;
+                var screen = Screen.FromPoint(new Point(x == int.MinValue ? Cursor.Position.X : x, y == int.MinValue ? Cursor.Position.Y : y));
+                var wa = screen.WorkingArea;
+                var target = new Rectangle(x, y, w, h);
+                if (x == int.MinValue || y == int.MinValue || !wa.IntersectsWith(target))
+                    target = new Rectangle(wa.X + (wa.Width - w) / 2, wa.Y + (wa.Height - h) / 2, w, h);
+                Bounds = target;
+                if (max) WindowState = FormWindowState.Maximized;
+            }
+            catch { }
+            ApplyWindowShape(WindowState == FormWindowState.Maximized);
+        }
+
+        private void SaveBounds()
+        {
+            try
+            {
+                var root = PingBridge.ReadSettingsFile();
+                var b = WindowState == FormWindowState.Normal ? Bounds : RestoreBounds;
+                root["window"] = new Dictionary<string, object>
+                {
+                    { "x", b.X }, { "y", b.Y }, { "w", b.Width }, { "h", b.Height },
+                    { "max", WindowState == FormWindowState.Maximized }
+                };
+                PingBridge.WriteSettingsFile(root);
+            }
+            catch { }
+        }
+
+        private static int GetInt(Dictionary<string, object> d, string key, int fallback)
+        {
+            try { if (d.ContainsKey(key) && d[key] != null) return Convert.ToInt32(d[key]); } catch { }
+            return fallback;
+        }
+
+        private static bool GetBool(Dictionary<string, object> d, string key, bool fallback)
+        {
+            try { if (d.ContainsKey(key) && d[key] != null) return Convert.ToBoolean(d[key]); } catch { }
+            return fallback;
+        }
+
+        private void ApplyWindowShape(bool maximized)
         {
             try
             {
@@ -701,19 +1588,54 @@ namespace AtkkPingHeroUI
                 DragNative.DwmSetWindowAttribute(Handle, 33, ref pref, sizeof(int));
             }
             catch { }
+            if (maximized)
+            {
+                Region = null;
+                return;
+            }
             try
             {
-                int r = 18;
+                int r = 16;
                 var path = new GraphicsPath();
                 int d = r * 2;
+                int w = Width, h = Height;
+                if (w <= d || h <= d) { Region = null; return; }
                 path.AddArc(0, 0, d, d, 180, 90);
-                path.AddArc(Width - d, 0, d, d, 270, 90);
-                path.AddArc(Width - d, Height - d, d, d, 0, 90);
-                path.AddArc(0, Height - d, d, d, 90, 90);
+                path.AddArc(w - d, 0, d, d, 270, 90);
+                path.AddArc(w - d, h - d, d, d, 0, 90);
+                path.AddArc(0, h - d, d, d, 90, 90);
                 path.CloseFigure();
                 Region = new Region(path);
             }
             catch { }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            const int WM_NCHITTEST = 0x0084;
+            if (m.Msg == WM_NCHITTEST && WindowState == FormWindowState.Normal)
+            {
+                base.WndProc(ref m);
+                if ((int)m.Result == 1) // HTCLIENT -> 自定义无边框窗口的可缩放边缘
+                {
+                    int grip = 7;
+                    Point p = PointToClient(Cursor.Position);
+                    bool left = p.X <= grip;
+                    bool right = p.X >= ClientSize.Width - grip;
+                    bool top = p.Y <= grip;
+                    bool bottom = p.Y >= ClientSize.Height - grip;
+                    if (top && left) m.Result = (IntPtr)13;
+                    else if (top && right) m.Result = (IntPtr)14;
+                    else if (bottom && left) m.Result = (IntPtr)16;
+                    else if (bottom && right) m.Result = (IntPtr)17;
+                    else if (left) m.Result = (IntPtr)10;
+                    else if (right) m.Result = (IntPtr)11;
+                    else if (top) m.Result = (IntPtr)12;
+                    else if (bottom) m.Result = (IntPtr)15;
+                }
+                return;
+            }
+            base.WndProc(ref m);
         }
     }
 

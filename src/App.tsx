@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+﻿import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   Button, Checkbox, Chip, Divider, Dropdown, DropdownItem, DropdownMenu,
@@ -6,11 +6,14 @@ import {
   Radio, RadioGroup, Tooltip, addToast,
 } from '@heroui/react';
 import {
-  Activity, AlertTriangle, ArrowUpRight, Copy, Database, Download, FileText,
-  Gauge, Info, Minus, Play, Radar, RadioTower, RotateCcw, Send, SlidersHorizontal,
-  Sparkles, Square, Terminal, Timer, Trash2, WifiOff, X,
+  Activity, AlertTriangle, ArrowUpRight, ChevronDown, Copy, Database, Download, FileSpreadsheet,
+  FileText, Gauge, Info, Maximize2, Minimize2, Minus, Play, Radar, RadioTower, RotateCcw,
+  Send, ShieldAlert, SlidersHorizontal, Sparkles, Square, Terminal, Timer, Trash2, WifiOff, X,
 } from 'lucide-react';
 import { atkk } from './bridge';
+import { TcpPanel, HttpPanel, MtrPanel, BatchPanel } from './Probes';
+
+type UiState = { paramsOpen: boolean; stopOpen: boolean };
 
 type Config = {
   host: string;
@@ -34,16 +37,26 @@ type Config = {
     recordTooLate: boolean;
     overAveragePct: number;
     mode: 'full' | 'small' | 'error';
+    timestampFormat: string;
   };
+  ui: UiState;
+};
+
+type ErrorBuckets = {
+  timeouts: number; unreachable: number; ttl: number;
+  filtered: number; resolve: number; permission: number; other: number;
 };
 
 type Stat = {
   sent: number; received: number; timeouts: number; errors: number;
   loss: number; min: number | null; max: number | null; avg: number | null;
-  start: string; elapsed: string; stop: string;
+  jitter: number | null; stddev: number | null;
+  p50: number | null; p90: number | null; p95: number | null; p99: number | null;
+  categories?: ErrorBuckets;
+  start: string; elapsed: string; stop: string; sampleWindow?: number;
 };
 
-type LineItem = { id: number; line: string; level: string; seq?: number; rtt?: number; size?: number; tooLate?: boolean };
+type LineItem = { id: number; line: string; level: string; category?: string; seq?: number; rtt?: number; size?: number; tooLate?: boolean };
 type HistoryPoint = { seq: number; rtt: number | null; size: number };
 
 const DEFAULT_CONFIG: Config = {
@@ -63,13 +76,24 @@ const DEFAULT_CONFIG: Config = {
   rangeFrom: 0,
   rangeTo: 1472,
   repeatPerSize: 1,
-  logSettings: { enabled: true, recordTooLate: false, overAveragePct: 50, mode: 'small' },
+  logSettings: { enabled: true, recordTooLate: false, overAveragePct: 50, mode: 'small', timestampFormat: 'yyyy-MM-dd HH:mm:ss.fff' },
+  ui: { paramsOpen: true, stopOpen: true },
 };
 
 const EMPTY_STATS: Stat = {
   sent: 0, received: 0, timeouts: 0, errors: 0, loss: 0,
-  min: null, max: null, avg: null, start: '--', elapsed: '--', stop: '--',
+  min: null, max: null, avg: null, jitter: null, stddev: null,
+  p50: null, p90: null, p95: null, p99: null,
+  categories: { timeouts: 0, unreachable: 0, ttl: 0, filtered: 0, resolve: 0, permission: 0, other: 0 },
+  start: '--', elapsed: '--', stop: '--',
 };
+
+const TS_FORMATS: { value: string; label: string }[] = [
+  { value: 'yyyy-MM-dd HH:mm:ss.fff', label: '2026-12-23 14:30:00.123' },
+  { value: 'yyyy/MM/dd HH:mm:ss', label: '2026/12/23 14:30:00' },
+  { value: 'HH:mm:ss.fff', label: '14:30:00.123' },
+  { value: 'yyyyMMdd-HHmmss', label: '20261223-143000' },
+];
 
 const fadeUp = {
   hidden: { opacity: 0, y: 8 },
@@ -81,11 +105,20 @@ function num(v: string, fallback = 0) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+function ms2(v: number | null | undefined) {
+  if (v === null || v === undefined) return '--';
+  return Number(v).toFixed(2);
+}
+function ms0(v: number | null | undefined) {
+  if (v === null || v === undefined) return '--';
+  return String(Math.round(Number(v)));
+}
+
 /* ---------------- Sparkline ---------------- */
 function Sparkline({ data, running }: { data: HistoryPoint[]; running: boolean }) {
-  const pts = data.slice(-48);
+  const pts = data.slice(-120);
+  const w = 800, h = 64, pad = 6;
   const max = Math.max(10, ...pts.map((p) => p.rtt || 0));
-  const w = 400, h = 44, pad = 4;
   const coords = pts.map((p, i) => {
     const x = pad + (pts.length === 1 ? (w - pad * 2) / 2 : (i / (pts.length - 1)) * (w - pad * 2));
     const y = p.rtt === null ? h - pad : h - pad - (p.rtt / max) * (h - pad * 2 - 2);
@@ -95,7 +128,7 @@ function Sparkline({ data, running }: { data: HistoryPoint[]; running: boolean }
   const area = path ? `${path} L${coords[coords.length - 1].x.toFixed(1)},${h - pad} L${coords[0].x.toFixed(1)},${h - pad} Z` : '';
   const last = coords[coords.length - 1];
   return (
-    <div className="relative h-[46px] w-full overflow-hidden rounded-lg border border-slate-200/80 bg-gradient-to-b from-sky-50/70 to-white">
+    <div className="relative w-full overflow-hidden rounded-lg border border-slate-200/80 bg-gradient-to-b from-sky-50/70 to-white" style={{ height: h }}>
       <svg viewBox={`0 0 ${w} ${h}`} className="h-full w-full" preserveAspectRatio="none">
         <defs>
           <linearGradient id="spFillL" x1="0" y1="0" x2="0" y2="1">
@@ -136,12 +169,13 @@ function Sparkline({ data, running }: { data: HistoryPoint[]; running: boolean }
   );
 }
 
-function StatTile({ label, value, unit, accent, icon, pulseKey }: {
-  label: string; value: string | number; unit?: string; accent?: string; icon?: React.ReactNode; pulseKey?: any;
+function StatTile({ label, value, unit, accent, icon, pulseKey, hint }: {
+  label: string; value: string | number; unit?: string; accent?: string; icon?: React.ReactNode; pulseKey?: any; hint?: string;
 }) {
   return (
     <motion.div
       className="stat-tile"
+      title={hint}
       key={pulseKey !== undefined ? String(pulseKey) : label}
       initial={pulseKey !== undefined ? { scale: 1.04 } : false}
       animate={{ scale: 1 }}
@@ -159,7 +193,6 @@ function StatTile({ label, value, unit, accent, icon, pulseKey }: {
   );
 }
 
-/* numeric input */
 function TinyNum({ value, onChange, min = 0, max = 999999, disabled, w = 'w-[70px]', suffix }: {
   value: number; onChange: (n: number) => void; min?: number; max?: number; disabled?: boolean; w?: string; suffix?: string;
 }) {
@@ -178,7 +211,6 @@ function TinyNum({ value, onChange, min = 0, max = 999999, disabled, w = 'w-[70p
   );
 }
 
-/* compact HeroUI checkbox / radio wrappers */
 function Chk({ children, checked, onChange, className = '' }: {
   children: React.ReactNode; checked: boolean; onChange: (v: boolean) => void; className?: string;
 }) {
@@ -207,6 +239,46 @@ function Rad({ children, value }: { children: React.ReactNode; value: string }) 
   );
 }
 
+function Section({ title, icon, open, onToggle, children, custom = 0 }: {
+  title: string; icon: React.ReactNode; open: boolean; onToggle: () => void; children: React.ReactNode; custom?: number;
+}) {
+  return (
+    <motion.div variants={fadeUp} initial="hidden" animate="show" custom={custom} className="glass-card rounded-2xl px-3 py-2.5">
+      <button className="flex w-full items-center gap-1.5" onClick={onToggle} type="button">
+        <span className="section-caption">{icon}{title}</span>
+        <ChevronDown size={13} className={`ml-auto text-slate-400 transition-transform ${open ? '' : '-rotate-90'}`} />
+      </button>
+      <AnimatePresence initial={false}>
+        {open && (
+          <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }}
+            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }} style={{ overflow: 'hidden' }}>
+            <div className="mt-2">{children}</div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </motion.div>
+  );
+}
+
+function validateHost(raw: string) {
+  const h = raw.trim();
+  if (!h) return '请输入目标主机 IP 地址或主机名';
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (m) {
+    const bad = [m[1], m[2], m[3], m[4]].some((seg) => Number(seg) > 255);
+    return bad ? 'IPv4 每段需在 0~255 之间' : '';
+  }
+  if (h.includes(':')) {
+    if (/^[0-9a-fA-F:]+$/.test(h) && h.split(':').length >= 3) return '';
+    return 'IPv6 地址格式不正确';
+  }
+  const hostnameRe = /^(?=.{1,253}$)([a-zA-Z0-9_](?:[a-zA-Z0-9_-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/;
+  if (!hostnameRe.test(h)) return '主机名格式不正确（示例：192.168.1.1 或 www.example.com）';
+  return '';
+}
+
+type CtxState = { x: number; y: number; line?: LineItem } | null;
+
 export default function App() {
   const [config, setConfig] = useState<Config>(DEFAULT_CONFIG);
   const [stats, setStats] = useState<Stat>(EMPTY_STATS);
@@ -214,18 +286,26 @@ export default function App() {
   const [history, setHistory] = useState<HistoryPoint[]>([]);
   const [status, setStatus] = useState<'idle' | 'running' | 'stopped'>('idle');
   const [filter, setFilter] = useState<'all' | 'reply' | 'timeout' | 'error'>('all');
-  const [modal, setModal] = useState<null | 'dataSize' | 'pingLog' | 'notice' | 'about'>(null);
+  const [modal, setModal] = useState<null | 'dataSize' | 'pingLog' | 'notice' | 'about' | 'permission'>(null);
   const [localIp, setLocalIp] = useState('127.0.0.1');
-  const [version, setVersion] = useState('1.0.0');
+  const [version, setVersion] = useState('1.2.0');
   const [logPath, setLogPath] = useState('');
   const [ripple, setRipple] = useState<{ x: number; y: number; key: number } | null>(null);
+  const [isAdmin, setIsAdmin] = useState<boolean | null>(null);
+  const [permissionMsg, setPermissionMsg] = useState('');
+  const [maximized, setMaximized] = useState(false);
+  const [ctx, setCtx] = useState<CtxState>(null);
+  const [mode, setMode] = useState<'icmp' | 'tcp' | 'http' | 'mtr' | 'batch'>('icmp');
+  const [ifaces, setIfaces] = useState<{ name: string; description: string; ip: string }[]>([]);
   const lineId = useRef(0);
   const consoleRef = useRef<HTMLDivElement>(null);
 
   const patch = useCallback((p: Partial<Config>) => setConfig((c) => ({ ...c, ...p })), []);
-  const patchNested = useCallback(<K extends 'stopOn' | 'stopAfterSeconds' | 'logSettings'>(key: K, p: Partial<Config[K]>) => {
+  const patchNested = useCallback(<K extends 'stopOn' | 'stopAfterSeconds' | 'logSettings' | 'ui'>(key: K, p: Partial<Config[K]>) => {
     setConfig((c) => ({ ...c, [key]: { ...c[key], ...p } }));
   }, []);
+
+  const hostError = useMemo(() => validateHost(config.host), [config.host]);
 
   useEffect(() => {
     let cleanup = () => {};
@@ -237,17 +317,23 @@ export default function App() {
           stopOn: { ...DEFAULT_CONFIG.stopOn, ...(saved.stopOn || {}) },
           stopAfterSeconds: { ...DEFAULT_CONFIG.stopAfterSeconds, ...(saved.stopAfterSeconds || {}) },
           logSettings: { ...DEFAULT_CONFIG.logSettings, ...(saved.logSettings || {}) },
+          ui: { ...DEFAULT_CONFIG.ui, ...(saved.ui || {}) },
         });
         setLocalIp(await atkk.getLocalIp());
+        setIfaces(await atkk.getInterfaces());
         setVersion(await atkk.getVersion());
+        setIsAdmin(await atkk.isAdmin());
+        setMaximized(await atkk.isMaximized());
       } catch {}
     })();
     cleanup = atkk.onEvent((ev) => {
       if (ev.type === 'line') {
         const id = ++lineId.current;
-        setLines((prev) => [...prev.slice(-1500), { id, line: ev.line, level: ev.level, seq: ev.seq, rtt: ev.rtt, size: ev.size, tooLate: ev.tooLate }]);
+        setLines((prev) => [...prev.slice(-1900), {
+          id, line: ev.line, level: ev.level, category: ev.category, seq: ev.seq, rtt: ev.rtt, size: ev.size, tooLate: ev.tooLate,
+        }]);
         if (ev.seq !== undefined) {
-          setHistory((prev) => [...prev.slice(-47), {
+          setHistory((prev) => [...prev.slice(-119), {
             seq: ev.seq,
             rtt: ev.level === 'reply' || ev.level === 'latelate' ? ev.rtt : null,
             size: ev.size || 0,
@@ -258,13 +344,20 @@ export default function App() {
       } else if (ev.type === 'status') {
         setStatus(ev.status);
         if (ev.logPath) setLogPath(ev.logPath);
+      } else if (ev.type === 'env') {
+        setIsAdmin(!!ev.isAdmin);
+      } else if (ev.type === 'permission') {
+        setIsAdmin(!!ev.isAdmin);
+        setPermissionMsg(ev.message || 'ICMP 探测需要管理员权限');
+        setModal('permission');
+        addToast({ title: '权限不足', description: ev.message || '需要以管理员身份运行', color: 'danger', timeout: 6000 });
       } else if (ev.type === 'validation') {
         addToast({ title: '参数校验失败', description: ev.message, color: 'danger', timeout: 5000 });
       } else if (ev.type === 'error') {
         addToast({ title: 'ICMP 错误', description: ev.message, color: 'danger', timeout: 5000 });
       }
     });
-    const offMax = atkk.onMaximizedChange(() => {});
+    const offMax = atkk.onMaximizedChange((v: boolean) => setMaximized(v));
     return () => { cleanup(); offMax(); };
   }, []);
 
@@ -282,7 +375,11 @@ export default function App() {
     return () => clearTimeout(t);
   }, [config]);
 
-  const handleStart = async () => {
+  const handleStart = useCallback(async () => {
+    if (hostError) {
+      addToast({ title: '目标主机无效', description: hostError, color: 'danger', timeout: 4000 });
+      return;
+    }
     setLines([]); setHistory([]); setStats(EMPTY_STATS); setFilter('all'); setLogPath('');
     try {
       const res = await atkk.start(config);
@@ -292,10 +389,39 @@ export default function App() {
     } catch (e: any) {
       addToast({ title: '启动失败', description: e.message, color: 'danger' });
     }
-  };
-  const handleStop = async () => { await atkk.stop(); };
+  }, [config, hostError]);
+
+  const handleStop = useCallback(async () => { await atkk.stop(); }, []);
+
+  /* Space 开始 / 停止（输入框、按钮聚焦时不拦截） */
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.code !== 'Space' || e.ctrlKey || e.altKey || e.metaKey) return;
+      const t = e.target as HTMLElement | null;
+      if (t) {
+        const tag = t.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'BUTTON' || tag === 'SELECT' || t.isContentEditable) return;
+        if (t.getAttribute && t.getAttribute('role') === 'button') return;
+      }
+      e.preventDefault();
+      if (status === 'running') handleStop(); else handleStart();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [status, handleStart, handleStop]);
+
+  /* 点击任意位置关闭右键菜单 */
+  useEffect(() => {
+    if (!ctx) return;
+    const close = () => setCtx(null);
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setCtx(null); };
+    window.addEventListener('mousedown', close);
+    window.addEventListener('keydown', onKey);
+    return () => { window.removeEventListener('mousedown', close); window.removeEventListener('keydown', onKey); };
+  }, [ctx]);
+
   const handleReset = () => {
-    setConfig({ ...DEFAULT_CONFIG });
+    setConfig({ ...DEFAULT_CONFIG, ui: { ...DEFAULT_CONFIG.ui } });
     addToast({ title: '已恢复默认设置', color: 'success', timeout: 1800 });
   };
   const handleRipple = (e: React.MouseEvent<HTMLButtonElement>) => {
@@ -316,19 +442,55 @@ export default function App() {
     return lines.filter((l) => l.level === 'error' || l.level === 'latelate');
   }, [lines, filter]);
 
-  const exportText = () => lines.map((l) => l.line).join('\r\n');
-  const copyOutput = async () => {
-    try { await navigator.clipboard.writeText(exportText()); addToast({ title: '已复制输出', color: 'success', timeout: 1600 }); }
-    catch { addToast({ title: '复制失败', color: 'danger', timeout: 1800 }); }
+  const exportText = useCallback(() => lines.map((l) => l.line).join('\r\n'), [lines]);
+  const copyText = async (text: string, tip = '已复制') => {
+    try {
+      await navigator.clipboard.writeText(text);
+      addToast({ title: tip, color: 'success', timeout: 1400 });
+    } catch {
+      addToast({ title: '复制失败', color: 'danger', timeout: 1800 });
+    }
   };
-  const saveOutput = () => {
-    const blob = new Blob([exportText()], { type: 'text/plain;charset=utf-8' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = `AtkkPing-${config.host || 'result'}.txt`;
-    a.click();
-    URL.revokeObjectURL(a.href);
-    addToast({ title: '输出已另存', color: 'success', timeout: 1800 });
+  const summaryText = useCallback(() => {
+    const c = stats.categories || EMPTY_STATS.categories!;
+    return [
+      `AtkkPing 统计摘要`,
+      `目标: ${config.host}`,
+      `发送 ${stats.sent} / 接收 ${stats.received} / 丢失 ${stats.loss.toFixed(2)}%`,
+      `最小 ${ms0(stats.min)}ms / 平均 ${ms2(stats.avg)}ms / 最大 ${ms0(stats.max)}ms`,
+      `抖动 ${ms2(stats.jitter)}ms / 标准差 ${ms2(stats.stddev)}ms`,
+      `P50 ${ms2(stats.p50)}ms / P90 ${ms2(stats.p90)}ms / P95 ${ms2(stats.p95)}ms / P99 ${ms2(stats.p99)}ms`,
+      `错误分类: 超时 ${c.timeouts} / 不可达 ${c.unreachable} / TTL ${c.ttl} / 被过滤 ${c.filtered} / 解析失败 ${c.resolve} / 权限 ${c.permission} / 其它 ${c.other}`,
+      `开始 ${stats.start} / 结束 ${stats.stop} / 经过 ${stats.elapsed}`,
+    ].join('\r\n');
+  }, [config.host, stats]);
+
+  const saveCsv = async () => {
+    try {
+      const res = await atkk.exportCsv(config.logSettings.timestampFormat);
+      if (res.ok) addToast({ title: 'CSV 已导出', description: `${res.count ?? 0} 条记录 · ${res.path ?? ''}`, color: 'success', timeout: 3200 });
+      else if (!res.canceled) addToast({ title: '导出失败', description: res.error || '未知错误', color: 'danger', timeout: 3000 });
+    } catch (e: any) {
+      addToast({ title: '导出失败', description: e.message, color: 'danger' });
+    }
+  };
+  const saveTxt = async () => {
+    try {
+      const res = await atkk.exportText(exportText(), `AtkkPing-${(config.host || 'result').replace(/[\\/:*?"<>|]/g, '_')}.txt`);
+      if (res.ok) addToast({ title: '输出已另存', description: res.path || '', color: 'success', timeout: 2600 });
+      else if (!res.canceled) addToast({ title: '另存失败', description: res.error || '未知错误', color: 'danger', timeout: 3000 });
+    } catch (e: any) {
+      addToast({ title: '另存失败', description: e.message, color: 'danger' });
+    }
+  };
+
+  const relaunchAdmin = async () => {
+    try {
+      const res = await atkk.relaunchAsAdmin();
+      if (!res.ok) addToast({ title: '无法提升权限', description: res.error || '已取消', color: 'warning', timeout: 3000 });
+    } catch (e: any) {
+      addToast({ title: '无法提升权限', description: e.message, color: 'danger' });
+    }
   };
 
   const packetDots = useMemo(() => {
@@ -340,12 +502,18 @@ export default function App() {
     });
   }, [history]);
 
-  const lineColor = (level: string) => {
-    switch (level) {
+  const lineColor = (l: LineItem) => {
+    switch (l.level) {
       case 'header': return 'text-sky-700';
       case 'summary': return 'text-amber-600 font-semibold';
-      case 'timeout': return 'text-rose-600';
-      case 'error': return 'text-red-600';
+      case 'timeout': return 'text-amber-600';
+      case 'error':
+        switch (l.category) {
+          case 'ttl': return 'text-orange-600';
+          case 'filtered': return 'text-fuchsia-600';
+          case 'permission': return 'text-rose-600 font-semibold';
+          default: return 'text-red-600';
+        }
       case 'latelate': return 'text-amber-600';
       default: return 'text-emerald-700';
     }
@@ -355,8 +523,25 @@ export default function App() {
     if (e.button !== 0) return;
     const el = e.target as HTMLElement;
     if (el.closest('button,[role="button"],a,input,select,textarea')) return;
-    try { (window as any).chrome?.webview?.postMessage('atkk-drag'); } catch {}
+    try { (window as chromeWebview).chrome?.webview?.postMessage('atkk-drag'); } catch {}
   };
+
+  const openCtx = (e: React.MouseEvent, line?: LineItem) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setCtx({ x: e.clientX, y: e.clientY, line });
+  };
+
+  const cats = stats.categories || EMPTY_STATS.categories!;
+  const catPills: [string, number, string][] = [
+    ['超时', cats.timeouts, 'text-amber-600 border-amber-200 bg-amber-50'],
+    ['不可达', cats.unreachable, 'text-rose-600 border-rose-200 bg-rose-50'],
+    ['TTL 过期', cats.ttl, 'text-orange-600 border-orange-200 bg-orange-50'],
+    ['被过滤', cats.filtered, 'text-fuchsia-600 border-fuchsia-200 bg-fuchsia-50'],
+    ['解析失败', cats.resolve, 'text-rose-600 border-rose-200 bg-rose-50'],
+    ['权限', cats.permission, 'text-rose-700 border-rose-300 bg-rose-100'],
+    ['其它', cats.other, 'text-slate-600 border-slate-200 bg-slate-50'],
+  ];
 
   return (
     <div className="app-shell" onMouseMove={handleMouseMove}>
@@ -380,13 +565,25 @@ export default function App() {
           <Chip size="sm" variant="flat" classNames={{ base: 'h-[20px] border border-blue-200 bg-blue-50 px-1.5', content: 'text-[10.5px] font-bold tracking-wide text-blue-600' }}>
             HeroUI
           </Chip>
+          <Chip size="sm" variant="flat" classNames={{ base: 'h-[20px] border border-slate-200 bg-slate-50 px-1.5', content: 'font-mono text-[10px] text-slate-500' }}>
+            v{version}
+          </Chip>
         </div>
 
         <div className="flex items-center gap-1.5">
           <div className={`mr-1.5 flex items-center gap-1.5 rounded-full border px-2.5 py-[3px] text-[11.5px] font-medium transition-colors ${
             status === 'running' ? 'border-blue-200 bg-blue-50 text-blue-600' : 'border-slate-200 bg-white text-slate-500'}`}>
             <span className={`h-1.5 w-1.5 rounded-full ${status === 'running' ? 'bg-blue-500 animate-pulse' : status === 'stopped' ? 'bg-amber-400' : 'bg-emerald-400'}`} />
-            {status === 'running' ? `探测中 #${stats.sent}` : status === 'stopped' ? '已停止' : '就绪'}
+            {status === 'running' ? (mode === 'icmp' ? `探测中 #${stats.sent}` : `探测中 · ${mode === 'http' ? 'HTTP' : mode.toUpperCase()}`) : status === 'stopped' ? '已停止' : '就绪'}
+          </div>
+          <div className="mr-1.5 flex items-center rounded-xl border border-slate-200/80 bg-white/80 p-0.5">
+            {([['icmp', 'ICMP Ping'], ['tcp', 'TCP'], ['http', 'HTTP(S)'], ['mtr', 'MTR'], ['batch', '批量']] as const).map(([k, label]) => (
+              <button key={k} title={k === 'mtr' ? '持续路由追踪' : k === 'batch' ? '批量 Ping / 主机清单' : k === 'tcp' ? 'TCP 端口连通探测' : k === 'http' ? 'HTTP / HTTPS 探测' : 'ICMP 丢包测试'}
+                onClick={() => { if (mode !== k) { atkk.stop(); setMode(k); } }}
+                className={`rounded-lg px-2.5 py-[5px] text-[11.5px] font-semibold transition ${mode === k ? 'bg-gradient-to-r from-blue-500 to-indigo-500 text-white shadow-sm' : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700'}`}>
+                {label}
+              </button>
+            ))}
           </div>
           <Dropdown placement="bottom-end">
             <DropdownTrigger>
@@ -408,31 +605,37 @@ export default function App() {
             </DropdownMenu>
           </Dropdown>
           <button className="win-btn" onClick={() => atkk.minimize()} title="最小化"><Minus size={16} /></button>
+          <button className="win-btn" onClick={() => { atkk.toggleMaximize(); setMaximized((v) => !v); }} title={maximized ? '还原' : '最大化'}>
+            {maximized ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+          </button>
           <button className="win-btn close" onClick={() => atkk.close()} title="退出"><X size={17} /></button>
         </div>
       </div>
 
-      {/* ============ Content ============ */}
-      <div className="flex-1 overflow-y-auto px-3.5 py-3">
-        <div className="flex flex-col gap-2.5">
-
+      {/* ============ Workspace (横版：左配置 / 右统计+输出) ============ */}
+      {mode === 'icmp' ? (
+      <div className="workspace">
+        <aside className="workspace-side">
           {/* --- Target + Start --- */}
-          <motion.div variants={fadeUp} initial="hidden" animate="show" custom={0} className="glass-card hero-card rounded-2xl px-3.5 py-3">
-            <div className="flex items-center gap-2.5">
+          <motion.div variants={fadeUp} initial="hidden" animate="show" custom={0} className="glass-card hero-card rounded-2xl px-3 py-2.5">
+            <div className="flex items-start gap-2">
               <Input
-                size="md" label="目标主机" labelPlacement="outside-left" placeholder="IP 地址或主机名，例如 127.0.0.1"
+                size="md" label="目标主机" labelPlacement="outside-top" placeholder="IP 或主机名"
                 value={config.host} onValueChange={(v) => patch({ host: v })}
+                isInvalid={!!hostError && config.host.trim().length > 0}
+                errorMessage={config.host.trim().length > 0 ? hostError || undefined : undefined}
                 startContent={<RadioTower size={17} className="text-blue-500" />}
                 classNames={{
                   base: 'flex-1 min-w-0',
                   mainWrapper: 'flex-1 min-w-0',
-                  label: '!w-[70px] shrink-0 !ps-0 !pe-1 text-[13px] font-semibold text-slate-600',
+                  label: '!text-[12px] font-semibold text-slate-600 pb-1',
                   inputWrapper: 'h-9 min-h-9 rounded-xl border border-slate-200 bg-white shadow-none data-[hover=true]:border-blue-300 group-data-[focus=true]:border-blue-500 group-data-[focus=true]:bg-white group-data-[focus=true]:shadow-[0_0_0_3px_rgba(22,119,255,0.12)]',
                   input: 'font-mono !text-[13.5px] text-slate-800 placeholder:text-slate-400',
+                  errorMessage: 'text-[10.5px] text-rose-500 pt-0.5',
                 }}
               />
-              <motion.div whileHover={{ scale: 1.02 }} className={`action-stage h-9 w-[104px] shrink-0 ${status === 'running' ? 'stop-mode' : ''}`}>
-                <button className={`action-btn text-[14px] ${status === 'running' ? 'stop-mode' : ''}`} onClick={(e) => { handleRipple(e); status === 'running' ? handleStop() : handleStart(); }}>
+              <motion.div whileHover={{ scale: 1.02 }} className={`action-stage mt-[22px] h-9 w-[96px] shrink-0 ${status === 'running' ? 'stop-mode' : ''}`}>
+                <button className={`action-btn text-[13.5px] ${status === 'running' ? 'stop-mode' : ''}`} onClick={(e) => { handleRipple(e); status === 'running' ? handleStop() : handleStart(); }}>
                   <AnimatePresence>
                     {ripple && (
                       <motion.span key={ripple.key} className="pointer-events-none absolute rounded-full bg-white/40"
@@ -445,18 +648,18 @@ export default function App() {
                   <AnimatePresence mode="wait" initial={false}>
                     {status === 'running' ? (
                       <motion.span key="stop" className="flex items-center gap-1.5" initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }}>
-                        <Square size={13} className="fill-white" /> 停止
+                        <Square size={12} className="fill-white" /> 停止
                       </motion.span>
                     ) : (
                       <motion.span key="start" className="flex items-center gap-1.5" initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -6 }}>
-                        <Play size={14} className="fill-white" /> 开始
+                        <Play size={13} className="fill-white" /> 开始
                       </motion.span>
                     )}
                   </AnimatePresence>
                 </button>
               </motion.div>
             </div>
-            <div className="mt-2 flex items-center gap-1.5 pl-[70px]">
+            <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
               <span className="whitespace-nowrap text-[10.5px] text-slate-400">快速填入</span>
               {['127.0.0.1', 'localhost', '192.168.1.1'].map((p) => (
                 <button key={p} onClick={() => patch({ host: p })}
@@ -466,44 +669,64 @@ export default function App() {
               ))}
               <span className="ml-auto whitespace-nowrap font-mono text-[10.5px] text-slate-400">本机 {localIp}</span>
             </div>
-          </motion.div>
-
-          {/* --- Parameters --- */}
-          <motion.div variants={fadeUp} initial="hidden" animate="show" custom={1} className="glass-card rounded-2xl px-3.5 py-3">
-            <div className="mb-2 section-caption"><SlidersHorizontal size={13} /> 探测参数</div>
-            <div className="flex flex-col gap-2">
-              <div className="flex items-center gap-2.5">
-                <span className="w-[36px] text-[12.5px] text-slate-500">间隔</span>
-                <TinyNum value={config.interval} onChange={(v) => patch({ interval: v })} min={1} max={60000} disabled={config.ignoreInterval} w="w-[72px]" suffix="ms" />
-                <Chk checked={config.ignoreInterval} onChange={(v) => patch({ ignoreInterval: v })}>最快 Ping（忽略间隔）</Chk>
-                <Chk className="ml-auto" checked={config.logEnabled} onChange={(v) => patch({ logEnabled: v })}>Ping 日志</Chk>
-              </div>
-              <div className="flex items-center gap-2.5">
-                <span className="w-[36px] text-[12.5px] text-slate-500">次数</span>
-                <TinyNum value={config.count} onChange={(v) => patch({ count: v })} min={1} max={999999} disabled={config.forever} w="w-[72px]" />
-                <Chk checked={config.forever} onChange={(v) => patch({ forever: v })}>永远 Ping</Chk>
-                <Chk className="ml-auto" checked={config.df} onChange={(v) => patch({ df: v })}>不分割数据包 (DF)</Chk>
-              </div>
-              <div className="flex items-center gap-2">
-                <span className="w-[36px] text-[12.5px] text-slate-500">TTL</span>
-                <TinyNum value={config.ttl} onChange={(v) => patch({ ttl: v })} min={1} max={255} w="w-[64px]" />
-                <span className="ml-1.5 text-[12.5px] text-slate-500">数据量</span>
-                <TinyNum value={config.dataSize} onChange={(v) => patch({ dataSize: v })} min={0} max={1472} w="w-[68px]" />
-                <span className="text-[11px] text-slate-400">B</span>
-                <Button size="md" variant="flat" className="glow-btn ml-auto h-8 min-w-0 rounded-lg border border-blue-200 bg-blue-50 px-3 text-[12px] font-medium text-blue-600"
-                  onPress={() => { patch({ dataSize: 1472 }); addToast({ title: '已设置最大 MTU', description: '数据量 1472 字节（以太网）', color: 'success', timeout: 1500 }); }}>
-                  <Gauge size={13} /> 最大 MTU
-                </Button>
-                <Button size="md" variant="flat" className="glow-btn h-8 min-w-0 rounded-lg border border-indigo-200 bg-indigo-50 px-3 text-[12px] font-medium text-indigo-600" onPress={() => setModal('dataSize')}>
-                  <Database size={13} /> 数据量选项
-                </Button>
-              </div>
+            <div className="mt-1.5 flex items-center gap-1 text-[10px] text-slate-400">
+              <Info size={11} className="shrink-0" /> 快捷键 <span className="rounded bg-slate-100 px-1 font-mono text-[10px] text-slate-500">Space</span> 开始 / 停止
             </div>
           </motion.div>
 
+          {/* --- 权限提示 --- */}
+          {isAdmin === false && (
+            <div className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-2.5 py-2">
+              <ShieldAlert size={15} className="shrink-0 text-amber-600" />
+              <div className="min-w-0 flex-1">
+                <div className="text-[11.5px] font-semibold text-amber-800">非管理员权限运行</div>
+                <div className="truncate text-[10.5px] text-amber-700/80">部分 ICMP 模式可能受限</div>
+              </div>
+              <Button size="sm" variant="flat" className="h-7 min-w-0 shrink-0 rounded-lg border border-amber-300 bg-white px-2 text-[11px] font-medium text-amber-700"
+                onPress={relaunchAdmin}>
+                以管理员重启
+              </Button>
+            </div>
+          )}
+
+          {/* --- Parameters --- */}
+          <Section title="探测参数" icon={<SlidersHorizontal size={13} />} open={config.ui.paramsOpen}
+            onToggle={() => patchNested('ui', { paramsOpen: !config.ui.paramsOpen })} custom={1}>
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center gap-2">
+                <span className="w-[30px] shrink-0 text-[12px] text-slate-500">间隔</span>
+                <TinyNum value={config.interval} onChange={(v) => patch({ interval: v })} min={1} max={60000} disabled={config.ignoreInterval} w="w-[76px]" suffix="ms" />
+                <span className="ml-auto text-[12px] text-slate-500">次数</span>
+                <TinyNum value={config.count} onChange={(v) => patch({ count: v })} min={1} max={999999} disabled={config.forever} w="w-[70px]" />
+              </div>
+              <div className="grid grid-cols-2 gap-x-3 gap-y-1.5">
+                <Chk checked={config.ignoreInterval} onChange={(v) => patch({ ignoreInterval: v })}>最快 Ping</Chk>
+                <Chk checked={config.forever} onChange={(v) => patch({ forever: v })}>永远 Ping</Chk>
+                <Chk checked={config.logEnabled} onChange={(v) => patch({ logEnabled: v })}>Ping 日志</Chk>
+                <Chk checked={config.df} onChange={(v) => patch({ df: v })}>DF 不分段</Chk>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="w-[30px] shrink-0 text-[12px] text-slate-500">TTL</span>
+                <TinyNum value={config.ttl} onChange={(v) => patch({ ttl: v })} min={1} max={255} w="w-[62px]" />
+                <span className="ml-1 text-[12px] text-slate-500">数据量</span>
+                <TinyNum value={config.dataSize} onChange={(v) => patch({ dataSize: v })} min={0} max={1472} w="w-[66px]" />
+                <span className="text-[11px] text-slate-400">B</span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <Button size="md" variant="flat" className="glow-btn h-8 min-w-0 flex-1 rounded-lg border border-blue-200 bg-blue-50 px-2 text-[11.5px] font-medium text-blue-600"
+                  onPress={() => { patch({ dataSize: 1472 }); addToast({ title: '已设置最大 MTU', description: '数据量 1472 字节（以太网）', color: 'success', timeout: 1500 }); }}>
+                  <Gauge size={12} /> 最大 MTU
+                </Button>
+                <Button size="md" variant="flat" className="glow-btn h-8 min-w-0 flex-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2 text-[11.5px] font-medium text-indigo-600" onPress={() => setModal('dataSize')}>
+                  <Database size={12} /> 数据量选项
+                </Button>
+              </div>
+            </div>
+          </Section>
+
           {/* --- Auto stop --- */}
-          <motion.div variants={fadeUp} initial="hidden" animate="show" custom={2} className="glass-card rounded-2xl px-3.5 py-3">
-            <div className="mb-2 section-caption"><Timer size={13} /> 停止条件</div>
+          <Section title="停止条件" icon={<Timer size={13} />} open={config.ui.stopOpen}
+            onToggle={() => patchNested('ui', { stopOpen: !config.ui.stopOpen })} custom={2}>
             <div className="flex flex-col gap-2">
               <div className="flex items-center gap-2">
                 <Chk checked={config.stopOn.enabled} onChange={(v) => patchNested('stopOn', { enabled: v })}>当</Chk>
@@ -511,69 +734,78 @@ export default function App() {
                 <span className="text-[12.5px] text-slate-500">次</span>
                 <RadioGroup orientation="horizontal" value={config.stopOn.mode} isDisabled={!config.stopOn.enabled}
                   onValueChange={(v) => patchNested('stopOn', { mode: v as any })}
-                  classNames={{ base: '!flex-row !flex-nowrap items-center gap-3', wrapper: '!m-0 !flex-row !flex-nowrap !gap-3' }}>
+                  classNames={{ base: '!flex-row !flex-nowrap items-center gap-2.5 ml-auto', wrapper: '!m-0 !flex-row !flex-nowrap !gap-2.5' }}>
                   <Rad value="total">总计超时</Rad>
                   <Rad value="consecutive">连续超时</Rad>
                 </RadioGroup>
-                <Chk className="ml-auto" checked={config.stopAfterSeconds.enabled} onChange={(v) => patchNested('stopAfterSeconds', { enabled: v })}>在</Chk>
+              </div>
+              <div className="flex items-center gap-2">
+                <Chk checked={config.stopAfterSeconds.enabled} onChange={(v) => patchNested('stopAfterSeconds', { enabled: v })}>在</Chk>
                 <TinyNum value={config.stopAfterSeconds.seconds} onChange={(v) => patchNested('stopAfterSeconds', { seconds: v })} min={1} max={999999} disabled={!config.stopAfterSeconds.enabled} w="w-[58px]" />
                 <span className="text-[12.5px] text-slate-500">秒后停止</span>
               </div>
-              <div className="flex items-center">
-                <Chk checked={config.stopOnError} onChange={(v) => patch({ stopOnError: v })}>出现除超时外的错误时停止</Chk>
-                <span className="ml-auto flex items-center gap-1 text-[11px] text-slate-400"><Info size={12} /> 任一条件满足即停止</span>
-              </div>
+              <Chk checked={config.stopOnError} onChange={(v) => patch({ stopOnError: v })}>出现除超时外的错误时停止</Chk>
+              <span className="flex items-center gap-1 text-[10.5px] text-slate-400"><Info size={11} /> 任一条件满足即停止</span>
             </div>
-          </motion.div>
+          </Section>
+        </aside>
 
+        <main className="workspace-main">
           {/* --- Statistics --- */}
-          <motion.div variants={fadeUp} initial="hidden" animate="show" custom={3} className="glass-card rounded-2xl px-3.5 py-3">
-            <div className="mb-2 flex items-center justify-between">
+          <motion.div variants={fadeUp} initial="hidden" animate="show" custom={3} className="glass-card flex shrink-0 flex-col gap-2 rounded-2xl px-3 py-2.5">
+            <div className="flex flex-wrap items-center gap-2">
               <div className="section-caption"><Activity size={13} /> Ping 统计信息</div>
-              <div className="flex items-center gap-1.5">
-                <Chip size="sm" variant="flat" color={stats.loss > 0 ? 'danger' : 'success'} classNames={{ base: 'h-[22px] px-2', content: 'font-mono text-[11.5px] font-semibold' }}>
-                  丢包 {stats.loss.toFixed(2)}%
-                </Chip>
-              </div>
+              <Chip size="sm" variant="flat" color={stats.loss > 0 ? 'danger' : 'success'} classNames={{ base: 'h-[20px] px-2', content: 'font-mono text-[11px] font-semibold' }}>
+                丢包 {stats.loss.toFixed(2)}%
+              </Chip>
+              <span className="font-mono text-[10.5px] text-slate-400">{stats.received} 接收 / {stats.sent} 发送</span>
+              <span className="ml-auto flex items-center gap-2.5 font-mono text-[10.5px] text-slate-500">
+                <span>开始 {stats.start}</span>
+                <span>经过 {stats.elapsed}</span>
+              </span>
             </div>
 
-            <div className="grid grid-cols-3 gap-2">
+            <div className="grid grid-cols-3 gap-1.5 min-[720px]:grid-cols-6">
               <StatTile label="发送包" value={stats.sent} accent="text-blue-600" icon={<Send size={13} />} pulseKey={stats.sent} />
               <StatTile label="超时" value={stats.timeouts} accent={stats.timeouts ? 'text-rose-600' : 'text-slate-800'} icon={<WifiOff size={13} />} pulseKey={stats.timeouts} />
               <StatTile label="包丢失" value={stats.loss.toFixed(2)} unit="%" accent={stats.loss ? 'text-rose-600' : 'text-emerald-600'} icon={<AlertTriangle size={13} />} pulseKey={stats.loss} />
-              <StatTile label="Ping 最小值" value={stats.min ?? '--'} unit={stats.min !== null ? 'ms' : ''} accent="text-emerald-600" icon={<ArrowUpRight size={13} />} pulseKey={stats.min} />
-              <StatTile label="Ping 最大值" value={stats.max ?? '--'} unit={stats.max !== null ? 'ms' : ''} accent="text-amber-600" icon={<Activity size={13} />} pulseKey={stats.max} />
-              <StatTile label="Ping 平均值" value={stats.avg !== null ? stats.avg.toFixed(2) : '--'} unit={stats.avg !== null ? 'ms' : ''} accent="text-indigo-600" icon={<Gauge size={13} />} pulseKey={stats.avg} />
+              <StatTile label="最小值" value={ms0(stats.min)} unit={stats.min !== null ? 'ms' : ''} accent="text-emerald-600" icon={<ArrowUpRight size={13} />} pulseKey={stats.min} />
+              <StatTile label="最大值" value={ms0(stats.max)} unit={stats.max !== null ? 'ms' : ''} accent="text-amber-600" icon={<Activity size={13} />} pulseKey={stats.max} />
+              <StatTile label="平均值" value={ms2(stats.avg)} unit={stats.avg !== null ? 'ms' : ''} accent="text-indigo-600" icon={<Gauge size={13} />} pulseKey={stats.avg} />
             </div>
 
-            <div className="mt-2"><Sparkline data={history} running={status === 'running'} /></div>
+            <div className="grid grid-cols-3 gap-1.5 min-[720px]:grid-cols-6">
+              <StatTile label="抖动" value={ms2(stats.jitter)} unit={stats.jitter !== null ? 'ms' : ''} accent="text-sky-600" hint="相邻两次 RTT 差值绝对值的平均" pulseKey={stats.jitter} />
+              <StatTile label="标准差" value={ms2(stats.stddev)} unit={stats.stddev !== null ? 'ms' : ''} accent="text-slate-700" hint="RTT 波动幅度" pulseKey={stats.stddev} />
+              <StatTile label="P50" value={ms2(stats.p50)} unit={stats.p50 !== null ? 'ms' : ''} accent="text-cyan-600" hint="50% 的探测结果快于该值" />
+              <StatTile label="P90" value={ms2(stats.p90)} unit={stats.p90 !== null ? 'ms' : ''} accent="text-teal-600" hint="90% 的探测结果快于该值" />
+              <StatTile label="P95" value={ms2(stats.p95)} unit={stats.p95 !== null ? 'ms' : ''} accent="text-emerald-600" hint="95% 的探测结果快于该值" />
+              <StatTile label="P99" value={ms2(stats.p99)} unit={stats.p99 !== null ? 'ms' : ''} accent="text-orange-600" hint="99% 的探测结果快于该值" />
+            </div>
 
-            <div className="mt-2 flex items-center gap-2">
-              <div className="flex flex-1 items-center gap-[4px]">
+            <Sparkline data={history} running={status === 'running'} />
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[10.5px] text-slate-400">错误分类</span>
+              {catPills.map(([label, count, cls]) => (
+                <span key={label}
+                  className={`rounded-md border px-1.5 py-[1px] font-mono text-[10px] transition ${count ? cls : 'border-slate-200 bg-slate-50 text-slate-400'}`}>
+                  {label} {count}
+                </span>
+              ))}
+              <div className="ml-auto flex items-center gap-[3px]">
                 {packetDots.map((state, i) => (
                   <motion.span key={i} className={`packet-dot ${state === 'ok' ? 'ok' : state === 'bad' ? 'bad' : ''}`}
                     animate={status === 'running' && i === (stats.sent % 20) ? { scale: [1, 1.55, 1] } : {}}
                     transition={{ duration: 0.5, repeat: status === 'running' ? Infinity : 0 }} />
                 ))}
               </div>
-              <span className="font-mono text-[10.5px] text-slate-400">{stats.received} 接收 / {stats.sent} 发送</span>
-            </div>
-
-            <div className="mt-2 grid grid-cols-3 gap-2 border-t border-slate-100 pt-1.5 text-[11px] text-slate-500">
-              {[
-                ['开始', stats.start], ['经过', stats.elapsed], ['停止', stats.stop],
-              ].map(([k, v]) => (
-                <div key={k as string} className="flex items-center gap-1 truncate">
-                  <span className="shrink-0 text-slate-400">{k}</span>
-                  <span className="truncate font-mono text-[11px] text-slate-600" title={v as string}>{v}</span>
-                </div>
-              ))}
             </div>
           </motion.div>
 
           {/* --- Console --- */}
-          <motion.div variants={fadeUp} initial="hidden" animate="show" custom={4} className="console-panel flex h-[190px] shrink-0 flex-col rounded-2xl">
-            <div className="flex items-center justify-between gap-2 border-b border-slate-100 bg-white/70 px-3 py-1.5">
+          <motion.div variants={fadeUp} initial="hidden" animate="show" custom={4} className="console-panel flex min-h-[170px] flex-1 flex-col rounded-2xl">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-white/70 px-3 py-1.5">
               <div className="flex items-center gap-2">
                 <Terminal size={14} className="text-blue-500" />
                 <span className="text-[12px] font-bold tracking-wide text-slate-600">结果输出</span>
@@ -585,25 +817,28 @@ export default function App() {
                     </button>
                   ))}
                 </div>
+                <span className="font-mono text-[10.5px] text-slate-400">{visibleLines.length} 条</span>
               </div>
               <div className="flex items-center gap-0.5">
-                <Tooltip content="复制" placement="top"><Button isIconOnly size="sm" variant="light" className="h-7 w-7 min-w-7 text-slate-400 hover:text-blue-600" onPress={copyOutput}><Copy size={14} /></Button></Tooltip>
-                <Tooltip content="另存为" placement="top"><Button isIconOnly size="sm" variant="light" className="h-7 w-7 min-w-7 text-slate-400 hover:text-blue-600" onPress={saveOutput}><Download size={14} /></Button></Tooltip>
+                <Tooltip content="复制全部" placement="top"><Button isIconOnly size="sm" variant="light" className="h-7 w-7 min-w-7 text-slate-400 hover:text-blue-600" onPress={() => copyText(exportText(), '已复制输出')}><Copy size={14} /></Button></Tooltip>
+                <Tooltip content="另存 TXT" placement="top"><Button isIconOnly size="sm" variant="light" className="h-7 w-7 min-w-7 text-slate-400 hover:text-blue-600" onPress={saveTxt}><Download size={14} /></Button></Tooltip>
+                <Tooltip content="导出 CSV" placement="top"><Button isIconOnly size="sm" variant="light" className="h-7 w-7 min-w-7 text-slate-400 hover:text-emerald-600" onPress={saveCsv}><FileSpreadsheet size={14} /></Button></Tooltip>
                 <Tooltip content="清空" placement="top"><Button isIconOnly size="sm" variant="light" className="h-7 w-7 min-w-7 text-slate-400 hover:text-rose-500" onPress={() => { setLines([]); setHistory([]); }}><Trash2 size={14} /></Button></Tooltip>
               </div>
             </div>
-            <div ref={consoleRef} className="console-scroll min-h-0 flex-1">
+            <div ref={consoleRef} className="console-scroll min-h-0 flex-1" onContextMenu={(e) => openCtx(e)}>
               <div className="px-3 pb-3 pt-2 font-mono text-[12px] leading-[1.7]">
                 <AnimatePresence initial={false}>
                   {visibleLines.length === 0 ? (
                     <motion.div key="empty" initial={{ opacity: 0 }} animate={{ opacity: 1 }}
-                      className="flex h-[124px] flex-col items-center justify-center gap-1.5 text-slate-400">
+                      className="flex h-[110px] flex-col items-center justify-center gap-1.5 text-slate-400">
                       <Radar size={20} className="opacity-50" />
                       <span className="text-[11.5px]">输入目标主机并点击「开始」启动 ICMP 丢包探测</span>
                     </motion.div>
                   ) : visibleLines.map((l) => (
                     <motion.div key={l.id} initial={{ opacity: 0, x: -6 }} animate={{ opacity: 1, x: 0 }} transition={{ duration: 0.14 }}
-                      className={`flex items-start gap-1.5 ${lineColor(l.level)}`}>
+                      onContextMenu={(e) => openCtx(e, l)}
+                      className={`flex items-start gap-1.5 ${lineColor(l)}`}>
                       {l.seq !== undefined && <span className="mt-[2px] shrink-0 rounded bg-slate-100 px-1 text-[10px] text-slate-500">#{l.seq}</span>}
                       <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{l.line}</span>
                       {l.rtt !== undefined && (
@@ -616,15 +851,45 @@ export default function App() {
                 </AnimatePresence>
               </div>
             </div>
-            {logPath && (
-              <div className="flex items-center justify-between border-t border-slate-100 bg-blue-50/50 px-3 py-1 font-mono text-[10px] text-blue-600/80">
-                <span className="truncate">日志：{logPath}</span>
-                <button className="ml-2 shrink-0 underline hover:text-blue-700" onClick={() => atkk.openLogFolder()}>打开目录</button>
-              </div>
-            )}
+            <div className="flex items-center justify-between gap-2 border-t border-slate-100 bg-blue-50/40 px-3 py-1">
+              <span className="truncate font-mono text-[10px] text-blue-600/80">{logPath ? `日志：${logPath}` : '右键结果可复制单条 / 统计摘要'}</span>
+              {logPath && <button className="ml-2 shrink-0 text-[10px] text-blue-600/80 underline hover:text-blue-700" onClick={() => atkk.openLogFolder()}>打开目录</button>}
+            </div>
           </motion.div>
-        </div>
+        </main>
       </div>
+      ) : mode === 'tcp' ? (<TcpPanel ifaces={ifaces} />) : mode === 'http' ? (<HttpPanel ifaces={ifaces} />) : mode === 'mtr' ? (<MtrPanel />) : (<BatchPanel />)}
+
+      {/* ============ Context Menu ============ */}
+      <AnimatePresence>
+        {ctx && (
+          <motion.div
+            initial={{ opacity: 0, scale: 0.96 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: 0.96 }}
+            transition={{ duration: 0.12 }}
+            style={{ left: Math.min(ctx.x, window.innerWidth - 190), top: Math.min(ctx.y, window.innerHeight - 190) }}
+            className="ctx-menu"
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <button className="ctx-item" disabled={!ctx.line}
+              onClick={() => { if (ctx.line) copyText(ctx.line.line, '已复制本条记录'); setCtx(null); }}>
+              <Copy size={13} /> 复制本条记录
+            </button>
+            <button className="ctx-item" onClick={() => { copyText(config.host, '已复制目标地址'); setCtx(null); }}>
+              <RadioTower size={13} /> 复制目标地址
+            </button>
+            <button className="ctx-item" onClick={() => { copyText(exportText(), '已复制全部结果'); setCtx(null); }}>
+              <FileText size={13} /> 复制全部结果
+            </button>
+            <button className="ctx-item" onClick={() => { copyText(summaryText(), '已复制统计摘要'); setCtx(null); }}>
+              <Activity size={13} /> 复制统计摘要
+            </button>
+            <div className="my-1 h-px bg-slate-100" />
+            <button className="ctx-item danger" onClick={() => { setLines([]); setHistory([]); setCtx(null); }}>
+              <Trash2 size={13} /> 清空结果
+            </button>
+          </motion.div>
+        )}
+      </AnimatePresence>
 
       {/* ============ Data Size Modal ============ */}
       <Modal isOpen={modal === 'dataSize'} onOpenChange={(o) => !o && setModal(null)} size="sm" placement="center" backdrop="blur"
@@ -679,7 +944,7 @@ export default function App() {
 
       {/* ============ Ping Log Modal ============ */}
       <Modal isOpen={modal === 'pingLog'} onOpenChange={(o) => !o && setModal(null)} size="sm" placement="center" backdrop="blur"
-        classNames={{ base: 'max-w-[420px]', backdrop: 'bg-slate-900/25 backdrop-blur-[2px]' }}>
+        classNames={{ base: 'max-w-[440px]', backdrop: 'bg-slate-900/25 backdrop-blur-[2px]' }}>
         <ModalContent className="rounded-2xl border border-slate-200 bg-white shadow-2xl">
           <ModalHeader className="flex items-center gap-2 pb-1.5 text-[15px] font-bold text-slate-900">
             <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-50"><FileText size={15} className="text-emerald-600" /></span>
@@ -701,6 +966,20 @@ export default function App() {
                 <Rad key={v} value={v}>{t}</Rad>
               ))}
             </RadioGroup>
+            <Divider className="bg-slate-100" />
+            <div>
+              <div className="mb-1.5 text-[11.5px] font-semibold text-slate-500">时间戳格式（日志 / CSV 导出）</div>
+              <div className="flex flex-wrap gap-1.5">
+                {TS_FORMATS.map((f) => (
+                  <button key={f.value}
+                    onClick={() => patchNested('logSettings', { timestampFormat: f.value })}
+                    className={`rounded-lg border px-2 py-1 font-mono text-[10.5px] transition ${config.logSettings.timestampFormat === f.value
+                      ? 'border-blue-400 bg-blue-50 text-blue-600' : 'border-slate-200 bg-white text-slate-500 hover:border-blue-300'}`}>
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            </div>
             <div className="rounded-lg border border-sky-200/70 bg-sky-50/60 px-2.5 py-2 font-mono text-[10.5px] leading-[1.65] text-sky-800/80">
               日志文件名示例：<br />2026Dec23.143000.123from192.168.1.2to127.0.0.1.txt
             </div>
@@ -718,14 +997,39 @@ export default function App() {
 
       {/* ============ Notice ============ */}
       <Modal isOpen={modal === 'notice'} onOpenChange={(o) => !o && setModal(null)} size="sm" placement="center" backdrop="blur"
-        classNames={{ base: 'max-w-[420px]', backdrop: 'bg-slate-900/25 backdrop-blur-[2px]' }}>
+        classNames={{ base: 'max-w-[440px]', backdrop: 'bg-slate-900/25 backdrop-blur-[2px]' }}>
         <ModalContent className="rounded-2xl border border-slate-200 bg-white shadow-2xl">
           <ModalHeader className="flex items-center gap-2 pb-1.5 text-[15px] font-bold text-slate-900"><Info size={16} className="text-amber-500" /> 注意消息</ModalHeader>
           <ModalBody className="gap-2 py-1.5 text-[13px] leading-relaxed text-slate-600">
             <p>选中「最快 Ping（忽略间隔）」时，间隔时间仅作为超时使用，不再作为发送间隔，此时 Ping 速度最快。</p>
             <p>数据量超过 MTU 时数据包会被分段，以太网最大数据量为 1472 字节。</p>
+            <p>抖动、标准差与 P50~P99 百分位基于最近 5000 个成功回包计算，适合长时间巡检。</p>
+            <p>部分 ICMP 模式需要管理员权限，权限不足时程序会给出提示，不会静默失败。</p>
           </ModalBody>
           <ModalFooter className="pt-1"><Button size="sm" color="primary" className="h-8 px-5 text-[13px]" onPress={() => setModal(null)}>知道了</Button></ModalFooter>
+        </ModalContent>
+      </Modal>
+
+      {/* ============ Permission ============ */}
+      <Modal isOpen={modal === 'permission'} onOpenChange={(o) => !o && setModal(null)} size="sm" placement="center" backdrop="blur"
+        classNames={{ base: 'max-w-[430px]', backdrop: 'bg-slate-900/25 backdrop-blur-[2px]' }}>
+        <ModalContent className="rounded-2xl border border-slate-200 bg-white shadow-2xl">
+          <ModalHeader className="flex items-center gap-2 pb-1.5 text-[15px] font-bold text-slate-900">
+            <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-rose-50"><ShieldAlert size={15} className="text-rose-600" /></span>
+            需要管理员权限
+          </ModalHeader>
+          <ModalBody className="gap-2 py-1.5 text-[13px] leading-relaxed text-slate-600">
+            <p>{permissionMsg || 'ICMP 探测需要管理员权限。'}</p>
+            <p className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 font-mono text-[11px] text-slate-500">
+              也可以手动右键程序 → 以管理员身份运行
+            </p>
+          </ModalBody>
+          <ModalFooter className="gap-2 pt-1">
+            <Button size="sm" variant="light" className="h-8 px-4 text-[13px] text-slate-500" onPress={() => setModal(null)}>知道了</Button>
+            <Button size="sm" color="primary" className="h-8 px-4 text-[13px] font-semibold" onPress={() => { setModal(null); relaunchAdmin(); }}>
+              重新以管理员启动
+            </Button>
+          </ModalFooter>
         </ModalContent>
       </Modal>
 
@@ -743,6 +1047,7 @@ export default function App() {
               </div>
             </div>
             <Divider className="bg-slate-100" />
+            <p>v1.1 · 横版布局 / ICMP 错误细分 / 抖动与百分位统计 / CSV 导出 / 配置记忆</p>
             <p>Copyright (C) 2000 by Tomoyoshi Tsuchiya<br />Allied Telesis, K.K. Systems Engineerings</p>
             <p>汉化：偃月青龙　Windows2000b@163.com</p>
           </ModalBody>
@@ -752,3 +1057,5 @@ export default function App() {
     </div>
   );
 }
+
+type chromeWebview = { chrome?: any };

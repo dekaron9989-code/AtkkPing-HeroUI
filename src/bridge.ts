@@ -13,6 +13,11 @@ export type BridgeApi = {
   openLogFolder: () => Promise<string>;
   getLocalIp: () => Promise<string>;
   getVersion: () => Promise<string>;
+  getInterfaces: () => Promise<{ name: string; description: string; ip: string; index?: number }[]>;
+  isAdmin: () => Promise<boolean>;
+  relaunchAsAdmin: () => Promise<{ ok: boolean; error?: string }>;
+  exportCsv: (tsFormat: string) => Promise<{ ok: boolean; path?: string; count?: number; error?: string; canceled?: boolean }>;
+  exportText: (text: string, fileName: string) => Promise<{ ok: boolean; path?: string; error?: string; canceled?: boolean }>;
 };
 
 declare global {
@@ -52,6 +57,11 @@ function createWebView2Bridge(): BridgeApi | null {
     openLogFolder: async () => { sync.OpenLogFolder(); return ''; },
     getLocalIp: async () => sync.LocalIp(),
     getVersion: async () => sync.Version(),
+    getInterfaces: async () => JSON.parse(sync.GetInterfaces() || '[]'),
+    isAdmin: async () => !!sync.Admin(),
+    relaunchAsAdmin: async () => JSON.parse(sync.RelaunchAsAdmin()),
+    exportCsv: async (tsFormat) => JSON.parse(sync.ExportCsv(tsFormat || 'yyyy-MM-dd HH:mm:ss.fff')),
+    exportText: async (text, fileName) => JSON.parse(sync.ExportText(text, fileName || 'AtkkPing-output.txt')),
   };
 }
 
@@ -69,5 +79,10 @@ export const atkk: BridgeApi = window.atkk || createWebView2Bridge() || ({
   exeDir: async () => '',
   openLogFolder: async () => '',
   getLocalIp: async () => '127.0.0.1',
-  getVersion: async () => '1.0.0',
+  getVersion: async () => '1.1.0',
+  getInterfaces: async () => [],
+  isAdmin: async () => false,
+  relaunchAsAdmin: async () => ({ ok: false, error: '未检测到宿主运行时' }),
+  exportCsv: async () => ({ ok: false, error: '未检测到宿主运行时' }),
+  exportText: async () => ({ ok: false, error: '未检测到宿主运行时' }),
 });

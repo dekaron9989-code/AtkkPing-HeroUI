@@ -4,6 +4,17 @@ ATKKPING（原 `丢包测试.exe` / `AtkkPingβ6`）的界面重制版：保留�
 
 ![界面预览](docs/preview.png)
 
+## v1.2.0 新增功能
+
+- **TCP Ping**：指定端口 TCP 连通性探测，记录连接握手耗时，适合 ICMP 被封禁的服务器。
+- **HTTP / HTTPS 探测**：支持自定义协议、端口与路径，记录 TCP 建连、TLS 握手、TTFB、总耗时与 HTTP 响应状态码。
+- **MTR 持续路由追踪**：逐跳递增 TTL 持续探测，可视化路由链路，统计每一跳的延迟、丢包与到达状态，定位链路故障点。
+- **源网卡 / 源 IP 选择**：自动枚举本机多网卡出口，可在 TCP / HTTP(S) 探测中手动指定出口源 IP。
+- **批量 Ping / 主机清单**：支持导入 txt / csv 主机列表，多目标同时监控；支持主机备注、分组筛选与本地持久化。
+- 顶部新增模式切换页签：`ICMP Ping` / `TCP` / `HTTP(S)` / `MTR` / `批量`。
+
+> 界面预览中的其它截图见 `docs/shot-mtr.png`、`docs/shot-batch.png`。
+
 ## 下载
 
 前往 [Releases](https://github.com/dekaron9989-code/AtkkPing-HeroUI/releases/latest) 下载 **`AtkkPing-HeroUI.exe`**，双击即可运行，单文件约 2 MB。
