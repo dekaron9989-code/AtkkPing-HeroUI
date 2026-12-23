@@ -6,7 +6,7 @@ ATKKPING（原 `丢包测试.exe` / `AtkkPingβ6`）的界面重制版：保留�
 
 ## 下载
 
-前往 [Releases](../../releases/latest) 下载 **`AtkkPing-HeroUI.exe`**，双击即可运行，单文件约 2 MB。
+前往 [Releases](https://github.com/dekaron9989-code/AtkkPing-HeroUI/releases/latest) 下载 **`AtkkPing-HeroUI.exe`**，双击即可运行，单文件约 2 MB。
 
 > Windows 10/11 x64。程序启动时会将内嵌资源释放到 `%TEMP%\AtkkPingHeroUI_<hash>` 并加载运行，日志仍写入 exe 所在目录。
 
