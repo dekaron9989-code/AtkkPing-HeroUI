@@ -15,21 +15,13 @@
   <body>
     <div id="root"></div>
     <script>
-      (function () {
-        function show(msg) {
-          var el = document.createElement('pre');
-          el.style.cssText = 'position:fixed;left:0;top:0;right:0;bottom:0;z-index:99999;background:#fff;color:#b91c1c;font:12px/1.5 monospace;padding:12px;white-space:pre-wrap;overflow:auto';
-          el.textContent = msg;
-          (document.body || document.documentElement).appendChild(el);
-        }
-        window.addEventListener('error', function (e) {
-          show('JS ERROR: ' + (e.message || '') + '\n' + (e.filename || '') + ':' + (e.lineno || '') + ':' + (e.colno || '') + '\n' + (e.error && e.error.stack ? e.error.stack : ''));
-        });
-        window.addEventListener('unhandledrejection', function (e) {
-          var r = e.reason;
-          show('PROMISE REJECTION: ' + ((r && (r.stack || r.message)) || r));
-        });
-      })();
+      /* 只记录到控制台。早期版本会把异常糊成整屏红底覆盖层，任何 JS 异常都会让界面不可用。 */
+      window.addEventListener('error', function (e) {
+        try { console.error('[AtkkPing] JS ERROR:', e.message, e.filename + ':' + e.lineno + ':' + e.colno, e.error && e.error.stack); } catch (_) {}
+      });
+      window.addEventListener('unhandledrejection', function (e) {
+        try { var r = e.reason; console.error('[AtkkPing] PROMISE REJECTION:', (r && (r.stack || r.message)) || r); } catch (_) {}
+      });
     </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>

@@ -23,7 +23,9 @@ try {
 
   Write-Host '[2/3] Compiling C# WebView2 host (app.dll)...' -ForegroundColor Cyan
   $appExe = Join-Path $out 'AtkkPingApp.exe'
-  & $csc /nologo /target:winexe /platform:x64 /optimize+ "/win32icon:`"$(Join-Path $root 'assets\icon.ico')`"" "/out:`"$appExe`"" `
+  $manifest = Join-Path $root 'host\app.manifest'
+  if (-not (Test-Path $manifest)) { throw "DPI manifest not found: $manifest" }
+  & $csc /nologo /target:winexe /platform:x64 /optimize+ "/win32icon:`"$(Join-Path $root 'assets\icon.ico')`"" "/win32manifest:`"$manifest`"" "/out:`"$appExe`"" `
     "/r:`"$(Join-Path $framework 'System.dll')`"" `
     "/r:`"$(Join-Path $framework 'System.Core.dll')`"" `
     "/r:`"$(Join-Path $framework 'System.Drawing.dll')`"" `
@@ -48,7 +50,7 @@ try {
   }
 
   $singleExe = Join-Path $out 'AtkkPing-HeroUI.exe'
-  $bsArgs = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', "/out:`"$singleExe`"", "/win32icon:`"$(Join-Path $root 'assets\icon.ico')`"")
+  $bsArgs = @('/nologo', '/target:winexe', '/platform:x64', '/optimize+', "/out:`"$singleExe`"", "/win32icon:`"$(Join-Path $root 'assets\icon.ico')`"", "/win32manifest:`"$manifest`"")
   $bsArgs += $resources
   $bsArgs += (Join-Path $root 'single\Bootstrap.cs')
   & $csc @bsArgs

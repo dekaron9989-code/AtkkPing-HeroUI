@@ -4,6 +4,18 @@ ATKKPING（原 `丢包测试.exe` / `AtkkPingβ6`）的界面重制版：保留�
 
 ![界面预览](docs/preview-v130.png)
 
+## v1.3.1 更新内容（P0 修复）
+
+- **修复探测日志无限写盘**：`Echo()` 里每次发包都会同步 `File.AppendAllText` 写调试日志（网段模式一轮 254 条），已整段移除，不再产生 `echo_debug.log`。
+- **超时与间隔解耦**：原来 `timeout = interval`，间隔设 100ms 就等于 100ms 判丢包，正常网络也会被误判；现在默认 1000ms，可被配置项覆盖并夹在 700–4000ms。TCP / 网段 / 批量模式同步统一。
+- **修复「开始」重入**：原来只 `Join(300)` 就复位停止标志，旧线程还在跑 → 两个 worker 同时输出、统计互相覆盖；现在必须等旧线程真正退出，4 秒退不掉就返回「请稍候再试」而不是硬起新线程。
+- **日志目录固定**：日志不再写进运行时目录（`%TEMP%\AtkkPingHeroUI_<hash>`，升级会被清理），改为 `%LOCALAPPDATA%\AtkkPingHeroUI\logs`，「打开目录」与导出默认位置同步。
+- **导出不再卡界面**：CSV / TXT 导出改由后台线程执行 + 事件回执（`ExportCsvAsync` / `ExportTextAsync`），模态保存框不再阻塞 WebView2 消息泵。
+- **高 DPI 适配**：新增 `host/app.manifest`（PerMonitorV2），宿主与单文件引导均以 `/win32manifest` 编译，125% / 150% 缩放下不再整界面位图拉伸发虚。
+- **事件按帧合并**：网段 / 批量模式数百条消息改为攒一帧统一派发，交给 React 批量更新，避免多个面板逐条 `setState` 掉帧。
+- **移除调试错误覆盖层**：生产包里任何 JS 异常不再糊成整屏红底，改为 `console.error`。
+- **界面**：恢复被全局封杀的动效（卡片流光 / 按钮 ripple / HeroUI 弹窗过渡与 Spinner）；补齐统计第二行（抖动 / 标准差 / P95）；右键菜单按实测尺寸夹取边界；切换模式立即复位状态胶囊；权限提示改为「常规探测无需管理员，仅高级选项受限」。
+
 ## v1.3.0 更新内容
 
 - **全新应用图标**：蓝青渐变圆角图标 + 信号脉冲标识，exe、窗口标题栏同步启用；图标源码见 `tools/make_icon.py`。
@@ -28,16 +40,16 @@ ATKKPING（原 `丢包测试.exe` / `AtkkPingβ6`）的界面重制版：保留�
 
 ## 下载
 
-前往 [Releases](https://github.com/dekaron9989-code/AtkkPing-HeroUI/releases/latest) 下载 **`AtkkPing-HeroUI.exe`**（单文件绿色版，约 2.4 MB）或 **`AtkkPing-HeroUI-Setup-1.3.0.exe`**（安装包，自动创建快捷方式与卸载项）。
+前往 [Releases](https://github.com/dekaron9989-code/AtkkPing-HeroUI/releases/latest) 下载 **`AtkkPing-HeroUI.exe`**（单文件绿色版，约 2.4 MB）或 **`AtkkPing-HeroUI-Setup-1.3.1.exe`**（安装包，自动创建快捷方式与卸载项）。
 
-> Windows 10/11 x64。程序启动时会将内嵌资源释放到 `%TEMP%\AtkkPingHeroUI_<hash>` 并加载运行，日志仍写入 exe 所在目录。
+> Windows 10/11 x64。程序启动时会将内嵌资源释放到 `%TEMP%\AtkkPingHeroUI_<hash>` 并加载运行；Ping 日志与导出默认位置为 `%LOCALAPPDATA%\AtkkPingHeroUI\logs`，升级不会丢。
 
 ## 功能
 
 与原版 ATKKPING 一致：
 
 - **目标主机**：支持 IPv4 地址或域名，快速填入「网关」/「百度」
-- **Ping 间隔时间**：1–60000 ms，同时用作超时时间；可勾选「最快 Ping（忽略间隔）」
+- **Ping 间隔时间**：1–60000 ms；单次超时独立（默认 1000 ms，不随间隔缩短）；可勾选「最快 Ping（忽略间隔）」
 - **Ping 次数**：1–999999 次，或「永远 Ping」
 - **TTL**：1–255
 - **数据量 (Data Size)**：0–1472 字节，一键「最大 MTU」（以太网 1472 字节），支持 **固定 / 随机 / 递增** 三种模式与范围、每档次数

@@ -170,12 +170,12 @@ function Sparkline({ data, running }: { data: HistoryPoint[]; running: boolean }
   );
 }
 
-function StatTile({ label, value, unit, accent, icon, pulseKey, hint }: {
-  label: string; value: string | number; unit?: string; accent?: string; icon?: React.ReactNode; pulseKey?: any; hint?: string;
+function StatTile({ label, value, unit, accent, icon, pulseKey, hint, className }: {
+  label: string; value: string | number; unit?: string; accent?: string; icon?: React.ReactNode; pulseKey?: any; hint?: string; className?: string;
 }) {
   return (
     <motion.div
-      className="stat-tile"
+      className={`stat-tile ${className || ''}`}
       title={hint}
       key={pulseKey !== undefined ? String(pulseKey) : label}
       initial={pulseKey !== undefined ? { scale: 1.04 } : false}
@@ -289,13 +289,15 @@ export default function App() {
   const [filter, setFilter] = useState<'all' | 'reply' | 'timeout' | 'error'>('all');
   const [modal, setModal] = useState<null | 'dataSize' | 'pingLog' | 'notice' | 'about' | 'permission'>(null);
   const [localIp, setLocalIp] = useState('127.0.0.1');
-  const [version, setVersion] = useState('1.3.0');
+  const [version, setVersion] = useState('1.3.1');
   const [logPath, setLogPath] = useState('');
   const [ripple, setRipple] = useState<{ x: number; y: number; key: number } | null>(null);
   const [isAdmin, setIsAdmin] = useState<boolean | null>(null);
   const [permissionMsg, setPermissionMsg] = useState('');
   const [maximized, setMaximized] = useState(false);
   const [ctx, setCtx] = useState<CtxState>(null);
+  const [ctxPos, setCtxPos] = useState<{ left: number; top: number }>({ left: -9999, top: -9999 });
+  const ctxRef = useRef<HTMLDivElement>(null);
   const [mode, setMode] = useState<'icmp' | 'tcp' | 'http' | 'mtr' | 'batch' | 'subnet'>('icmp');
   const [ifaces, setIfaces] = useState<{ name: string; description: string; ip: string }[]>([]);
   const [gateway, setGateway] = useState('192.168.1.1');
@@ -532,7 +534,25 @@ export default function App() {
     e.preventDefault();
     e.stopPropagation();
     setCtx({ x: e.clientX, y: e.clientY, line });
+    // 先用估算尺寸落位，避免首帧闪在上一位置，随后按真实尺寸校正
+    setCtxPos({
+      left: Math.max(8, Math.min(e.clientX, window.innerWidth - 206)),
+      top: Math.max(8, Math.min(e.clientY, window.innerHeight - 226)),
+    });
   };
+
+  /* 右键菜单按真实尺寸夹取边界：不再用固定 190px 估算，避免贴底/贴右溢出 */
+  useEffect(() => {
+    if (!ctx) return;
+    const el = ctxRef.current;
+    const pad = 8;
+    const w = el?.offsetWidth || 190;
+    const h = el?.offsetHeight || 210;
+    setCtxPos({
+      left: Math.max(pad, Math.min(ctx.x, window.innerWidth - w - pad)),
+      top: Math.max(pad, Math.min(ctx.y, window.innerHeight - h - pad)),
+    });
+  }, [ctx]);
 
   const cats = stats.categories || EMPTY_STATS.categories!;
   const catPills: [string, number, string][] = [
@@ -574,7 +594,7 @@ export default function App() {
           <div className="mr-1.5 flex items-center rounded-xl border border-slate-200/80 bg-white/80 p-0.5">
             {([['icmp', 'ICMP Ping'], ['tcp', 'TCP'], ['http', 'HTTP(S)'], ['mtr', 'Tracert'], ['subnet', '网段'], ['batch', '批量']] as const).map(([k, label]) => (
               <button key={k} title={k === 'mtr' ? 'Tracert 路由追踪' : k === 'subnet' ? '网段 Ping（254 台主机方格图）' : k === 'batch' ? '批量 Ping / 主机清单' : k === 'tcp' ? 'TCP 端口连通探测' : k === 'http' ? 'HTTP / HTTPS 探测' : 'ICMP 丢包测试'}
-                onClick={() => { if (mode !== k) { atkk.stop(); setMode(k); } }}
+                onClick={() => { if (mode !== k) { atkk.stop(); setStatus('idle'); setCtx(null); setMode(k); } }}
                 className={`rounded-lg px-2.5 py-[5px] text-[11.5px] font-semibold transition ${mode === k ? 'bg-gradient-to-r from-blue-500 to-indigo-500 text-white shadow-sm' : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700'}`}>
                 {label}
               </button>
@@ -675,7 +695,7 @@ export default function App() {
               <ShieldAlert size={15} className="shrink-0 text-amber-600" />
               <div className="min-w-0 flex-1">
                 <div className="text-[11.5px] font-semibold text-amber-800">非管理员权限运行</div>
-                <div className="truncate text-[10.5px] text-amber-700/80">部分 ICMP 模式可能受限</div>
+                <div className="truncate text-[10.5px] text-amber-700/80">常规探测无需管理员，仅高级选项受限</div>
               </div>
               <Button size="sm" variant="flat" className="h-7 min-w-0 shrink-0 rounded-lg border border-amber-300 bg-white px-2 text-[11px] font-medium text-amber-700"
                 onPress={relaunchAdmin}>
@@ -769,8 +789,10 @@ export default function App() {
               <StatTile label="平均值" value={ms2(stats.avg)} unit={stats.avg !== null ? 'ms' : ''} accent="text-indigo-600" icon={<Gauge size={13} />} pulseKey={stats.avg} />
             </div>
 
-            <div className="grid grid-cols-3 gap-1.5 min-[720px]:grid-cols-6">
-              <StatTile label="抖动" value={ms2(stats.jitter)} unit={stats.jitter !== null ? 'ms' : ''} accent="text-sky-600" hint="相邻两次 RTT 差值绝对值的平均" pulseKey={stats.jitter} />
+            <div className="grid grid-cols-3 gap-1.5">
+              <StatTile label="抖动" value={ms2(stats.jitter)} unit={stats.jitter !== null ? 'ms' : ''} accent="text-sky-600" hint="相邻两次 RTT 差值绝对值的平均（网络稳定性）" pulseKey={stats.jitter} />
+              <StatTile label="标准差" value={ms2(stats.stddev)} unit={stats.stddev !== null ? 'ms' : ''} accent="text-violet-600" hint="RTT 的离散程度，越小越稳定" pulseKey={stats.stddev} />
+              <StatTile label="P95 延迟" value={ms2(stats.p95)} unit={stats.p95 !== null ? 'ms' : ''} accent="text-cyan-600" hint="95% 的探测包 RTT 低于该值（尾延迟）" pulseKey={stats.p95} />
             </div>
 
             <Sparkline data={history} running={status === 'running'} />
@@ -854,7 +876,8 @@ export default function App() {
           <motion.div
             initial={{ opacity: 0, scale: 0.96 }} animate={{ opacity: 1, scale: 1 }} exit={{ opacity: 0, scale: 0.96 }}
             transition={{ duration: 0.12 }}
-            style={{ left: Math.min(ctx.x, window.innerWidth - 190), top: Math.min(ctx.y, window.innerHeight - 190) }}
+            ref={ctxRef}
+            style={{ left: ctxPos.left, top: ctxPos.top }}
             className="ctx-menu"
             onMouseDown={(e) => e.stopPropagation()}
           >
@@ -1035,7 +1058,7 @@ export default function App() {
               </div>
             </div>
             <Divider className="bg-slate-100" />
-            <p>v1.1 · 横版布局 / ICMP 错误细分 / 抖动与百分位统计 / CSV 导出 / 配置记忆</p>
+            <p>v1.3.1 · 超时与间隔解耦 / 导出不再卡界面 / 高 DPI 适配 / 日志目录固定 / 事件合并渲染</p>
             <p>Copyright (C) 2000 by Tomoyoshi Tsuchiya<br />Allied Telesis, K.K. Systems Engineerings</p>
             <p>汉化：偃月青龙　Windows2000b@163.com</p>
           </ModalBody>

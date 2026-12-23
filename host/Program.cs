@@ -112,6 +112,7 @@ namespace AtkkPingHeroUI
         private Process helperProc;
         private Process mtrProc;
         private Thread worker;
+        private readonly object runLock = new object();
         private volatile bool stopRequested;
 
         public PingBridge(MainForm form)
@@ -176,7 +177,21 @@ namespace AtkkPingHeroUI
             return RuntimeDir();
         }
 
-        public string Version() { return "1.3.0"; }
+        /* 日志不能写进运行时目录（%TEMP%\AtkkPingHeroUI_<hash>）：单文件引导每次启动
+           会清理其它版本目录，升级即丢日志。固定写到 %LOCALAPPDATA%\AtkkPingHeroUI\logs。 */
+        public static string LogDir()
+        {
+            string fallback = Path.GetDirectoryName(Application.ExecutablePath);
+            try
+            {
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AtkkPingHeroUI", "logs");
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                return dir;
+            }
+            catch { return fallback; }
+        }
+
+        public string Version() { return "1.3.1"; }
         public void Minimize() { if (form != null) form.WindowState = FormWindowState.Minimized; }
         public void Close() { if (form != null) form.BeginInvoke(new Action(delegate { form.Close(); })); }
         public bool IsMaximized() { return form != null && form.WindowState == FormWindowState.Maximized; }
@@ -197,7 +212,7 @@ namespace AtkkPingHeroUI
 
         public void OpenLogFolder()
         {
-            try { Process.Start(new ProcessStartInfo("explorer.exe", "\"" + ExeDir() + "\"") { UseShellExecute = true }); } catch { }
+            try { Process.Start(new ProcessStartInfo("explorer.exe", "\"" + LogDir() + "\"") { UseShellExecute = true }); } catch { }
         }
 
         public static string GetLocalIp()
@@ -326,7 +341,7 @@ namespace AtkkPingHeroUI
                     {
                         dlg.Filter = filter;
                         dlg.FileName = fileName;
-                        dlg.InitialDirectory = ExeDir();
+                        dlg.InitialDirectory = LogDir();
                         dlg.OverwritePrompt = true;
                         dlg.AddExtension = true;
                         if (dlg.ShowDialog(form) == DialogResult.OK) path = dlg.FileName;
@@ -425,6 +440,41 @@ namespace AtkkPingHeroUI
             return json.Serialize(d);
         }
 
+        /* 导出走“后台线程执行 + 事件回传”：同步 host 对象会在 UI 线程弹模态保存框，
+           期间 WebView2 的消息泵被阻塞，表现为点导出整窗卡住。 */
+        private void RunExportAsync(string requestId, Func<string> work)
+        {
+            string rid = requestId == null ? "" : requestId;
+            Thread t = new Thread(delegate()
+            {
+                Dictionary<string, object> res;
+                try
+                {
+                    string payload = work();
+                    res = json.Deserialize<Dictionary<string, object>>(payload) ?? new Dictionary<string, object>();
+                }
+                catch (Exception ex)
+                {
+                    res = new Dictionary<string, object> { { "ok", false }, { "error", ex.Message } };
+                }
+                var d = new Dictionary<string, object> { { "requestId", rid } };
+                foreach (var kv in res) d[kv.Key] = kv.Value;
+                Emit("export", d);
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        public void ExportCsvAsync(string tsFormat, string requestId)
+        {
+            RunExportAsync(requestId, delegate { return ExportCsv(tsFormat); });
+        }
+
+        public void ExportTextAsync(string text, string defaultName, string requestId)
+        {
+            RunExportAsync(requestId, delegate { return ExportText(text, defaultName); });
+        }
+
         private void Emit(string type, object payload)
         {
             if (form == null || form.IsDisposed) return;
@@ -515,21 +565,29 @@ namespace AtkkPingHeroUI
             string mode = GetStr(cfg, "mode", "icmp");
             string err = mode == "icmp" ? Validate(cfg) : ValidateProbe(cfg, mode);
             if (err != null) return json.Serialize(new Dictionary<string, object> { { "ok", false }, { "error", err } });
-            stopRequested = true;
-            if (worker != null && worker.IsAlive) worker.Join(300);
-            stopRequested = false;
-            lock (recordsLock) records.Clear();
-            worker = new Thread(delegate()
+            lock (runLock)
             {
-                if (mode == "tcp") RunTcp(cfg);
-                else if (mode == "http" || mode == "https") RunHttp(cfg);
-                else if (mode == "mtr") RunMtr(cfg);
-                else if (mode == "subnet") RunSubnet(cfg);
-                else if (mode == "batch") RunBatch(cfg);
-                else RunPing(cfg);
-            });
-            worker.IsBackground = true;
-            worker.Start();
+                /* 先请求旧线程停止，并且一定要等它真正退出；旧线程没退出就复位
+                   stopRequested，会让两个 worker 同时 Emit，输出串行错乱、统计互相覆盖。 */
+                stopRequested = true;
+                Thread old = worker;
+                if (old != null && old.IsAlive && !old.Join(4000))
+                    return json.Serialize(new Dictionary<string, object> { { "ok", false }, { "error", "上一次探测仍在停止，请稍候再试。" } });
+                worker = null;
+                stopRequested = false;
+                lock (recordsLock) records.Clear();
+                worker = new Thread(delegate()
+                {
+                    if (mode == "tcp") RunTcp(cfg);
+                    else if (mode == "http" || mode == "https") RunHttp(cfg);
+                    else if (mode == "mtr") RunMtr(cfg);
+                    else if (mode == "subnet") RunSubnet(cfg);
+                    else if (mode == "batch") RunBatch(cfg);
+                    else RunPing(cfg);
+                });
+                worker.IsBackground = true;
+                worker.Start();
+            }
             return "{\"ok\":true}";
         }
 
@@ -641,7 +699,7 @@ namespace AtkkPingHeroUI
             string host = GetStr(cfg, "host", "").Trim();
             int port = GetInt(cfg, "port", 80);
             int interval = GetInt(cfg, "interval", 1000);
-            int timeout = GetInt(cfg, "timeout", interval);
+            int timeout = Math.Max(700, Math.Min(5000, GetInt(cfg, "timeout", 1000)));
             if (timeout < 100) timeout = 100;
             bool forever = GetBool(cfg, "forever", false);
             int maxCount = forever ? int.MaxValue : Math.Max(1, GetInt(cfg, "count", 4));
@@ -902,7 +960,7 @@ namespace AtkkPingHeroUI
         private void RunSubnet(Dictionary<string, object> cfg)
         {
             string baseIp = GetStr(cfg, "base", "").Trim();
-            int timeout = Math.Max(100, Math.Min(10000, GetInt(cfg, "timeout", 500)));
+            int timeout = Math.Max(300, Math.Min(10000, GetInt(cfg, "timeout", 500)));
             int interval = Math.Max(500, GetInt(cfg, "interval", 5000));
             Emit("status", new Dictionary<string, object> { { "status", "running" }, { "logPath", "" } });
             try
@@ -954,7 +1012,7 @@ namespace AtkkPingHeroUI
                 }
             }
             int interval = Math.Max(200, GetInt(cfg, "interval", 1000));
-            int timeout = Math.Max(100, GetInt(cfg, "timeout", interval));
+            int timeout = Math.Max(600, Math.Min(4000, GetInt(cfg, "timeout", 1000)));
             bool forever = GetBool(cfg, "forever", true);
             int maxCount = forever ? int.MaxValue : Math.Max(1, GetInt(cfg, "count", 4));
             int ttl = GetInt(cfg, "ttl", 32);
@@ -1125,13 +1183,6 @@ namespace AtkkPingHeroUI
             }
         }
 
-        private static string DbgFile()
-        {
-            string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AtkkPingHeroUI");
-            try { if (!Directory.Exists(dir)) Directory.CreateDirectory(dir); } catch { }
-            return Path.Combine(dir, "echo_debug.log");
-        }
-
         private static bool TryResolve(string host, out IPAddress ip)
         {
             ip = null;
@@ -1164,7 +1215,6 @@ namespace AtkkPingHeroUI
         private static Dictionary<string, object> Echo(string host, int timeout, byte ttl, bool df, int size, out uint status, out uint rtt, out int replyTtl, out int replyBytes, out string address, out string error)
         {
             status = 11050; rtt = 0; replyTtl = 0; replyBytes = 0; address = ""; error = "";
-            try { File.AppendAllText(DbgFile(), DateTime.Now.ToString("HH:mm:ss.fff") + " ENTER host=" + host + " size=" + size + "\r\n"); } catch { }
 
             IPAddress ip;
             if (!TryResolve(host, out ip))
@@ -1185,13 +1235,6 @@ namespace AtkkPingHeroUI
                 {
                     var opt = new PingOptions(ttl < 1 ? (byte)1 : ttl, df);
                     PingReply reply = ping.Send(ip, Math.Max(1, timeout), payload, opt);
-                    try
-                    {
-                        int w32 = Marshal.GetLastWin32Error();
-                        File.AppendAllText(DbgFile(),
-                            DateTime.Now.ToString("HH:mm:ss.fff") + " ip=" + ip + " status=" + reply.Status + " win32=" + w32 + "\r\n");
-                    }
-                    catch { }
                     if (reply == null)
                     {
                         status = 11050; error = "无响应";
@@ -1225,12 +1268,6 @@ namespace AtkkPingHeroUI
             }
             catch (SocketException se)
             {
-                try
-                {
-                    File.AppendAllText(DbgFile(),
-                        DateTime.Now.ToString("HH:mm:ss.fff") + " SE " + se.SocketErrorCode + "(" + se.ErrorCode + "): " + se.Message + "\r\n");
-                }
-                catch { }
                 if (se.SocketErrorCode == SocketError.AccessDenied)
                 {
                     status = 5; error = "权限不足：系统拒绝了 ICMP 请求，可尝试以管理员身份运行";
@@ -1241,12 +1278,6 @@ namespace AtkkPingHeroUI
             }
             catch (Exception ex)
             {
-                try
-                {
-                    File.AppendAllText(DbgFile(),
-                        DateTime.Now.ToString("HH:mm:ss.fff") + " EX " + ex.GetType().FullName + ": " + ex.Message + "\r\n");
-                }
-                catch { }
                 status = 11050; error = "探测失败：" + ex.Message;
                 return EchoResult(false, false, false, false, status, error, size);
             }
@@ -1319,7 +1350,9 @@ namespace AtkkPingHeroUI
         {
             string host = GetStr(cfg, "host", "").Trim();
             int interval = GetInt(cfg, "interval", 1000);
-            int timeout = interval;
+            /* 超时不再等于间隔：间隔 100ms 时用 100ms 判丢包会把正常网络误判为丢包。
+               默认 1000ms，允许配置项覆盖，并夹在 700~4000ms 之间。 */
+            int timeout = Math.Max(700, Math.Min(4000, GetInt(cfg, "timeout", 1000)));
             byte ttl = (byte)GetInt(cfg, "ttl", 32);
             bool df = GetBool(cfg, "df", false);
             bool forever = GetBool(cfg, "forever", false);
@@ -1352,7 +1385,7 @@ namespace AtkkPingHeroUI
                     var now = DateTime.Now;
                     string stamp = string.Format("{0}{1}{2}.{3}{4}{5}.{6}", now.Year, months[now.Month - 1], Pad(now.Day, 2), Pad(now.Hour, 2), Pad(now.Minute, 2), Pad(now.Second, 2), Pad(now.Millisecond, 3));
                     Func<string, string> safe = delegate(string s) { return string.Join("_", s.Split(Path.GetInvalidFileNameChars())); };
-                    logPath = Path.Combine(ExeDir(), stamp + "from" + safe(GetLocalIp()) + "to" + safe(host) + ".txt");
+                    logPath = Path.Combine(LogDir(), stamp + "from" + safe(GetLocalIp()) + "to" + safe(host) + ".txt");
                     log = new StreamWriter(new FileStream(logPath, FileMode.Append, FileAccess.Write, FileShare.Read), new UTF8Encoding(false));
                     log.WriteLine(FormatTs(tsFormat, now) + " ");
                     log.WriteLine("---- 本文件由 AtkkPing.exe 创建 -----");

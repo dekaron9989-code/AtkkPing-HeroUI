@@ -260,11 +260,24 @@ html, body, #root {
   font-variant-numeric: tabular-nums;
 }
 
-/* ============ 全局取消动画与闪烁 ============ */
-*, *::before, *::after {
-  animation: none !important;
-  transition: none !important;
-  scroll-behavior: auto !important;
+/* ============ 动效策略 ============
+   不再全局封杀 animation / transition：那会把卡片流光、按钮 ripple、HeroUI 的
+   Modal/Popover 过渡和 Spinner 旋转一起杀掉（加载图标会“冻住”）。
+   只在系统要求减少动态效果时降级，装饰层单独做合成隔离，避免整页重排。 */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* 背景装饰层：脱离命中测试与逐帧重排 */
+.spotlight,
+.aurora-blob {
+  pointer-events: none;
+  contain: paint;
 }
 
 /* ============ 全局字体尺寸优化（各页面统一放大偏小字号） ============ */

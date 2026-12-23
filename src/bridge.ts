@@ -32,13 +32,52 @@ function createWebView2Bridge(): BridgeApi | null {
   const sync = window.chrome?.webview?.hostObjects?.sync?.atkk;
   if (!sync) return null;
   const listeners = new Set<(p: any) => void>();
+  const pending = new Map<string, (r: any) => void>();
+
+  /* 事件按帧合并：网段 / 批量模式一轮会产生数百条消息，逐条回调会让每个面板
+     各自 setState，一帧内重复渲染多次。攒到下一帧统一派发，交给 React 批量更新。 */
+  const queue: any[] = [];
+  let scheduled = false;
+  const flush = () => {
+    scheduled = false;
+    const batch = queue.splice(0, queue.length);
+    for (const data of batch) listeners.forEach((cb) => cb(data));
+  };
+
   window.chrome.webview.addEventListener('message', (e: any) => {
-    try {
-      const data = typeof e.data === 'string' ? JSON.parse(e.data) : e.data;
-      if (!data || !data.type) return;
-      listeners.forEach((cb) => cb(data));
-    } catch {}
+    let data: any;
+    try { data = typeof e.data === 'string' ? JSON.parse(e.data) : e.data; } catch { return; }
+    if (!data || !data.type) return;
+    // 异步导出的回执按 requestId 直接交给等待方，不进入业务事件流
+    if (data.type === 'export' && data.requestId) {
+      const done = pending.get(data.requestId);
+      if (done) { pending.delete(data.requestId); done(data); return; }
+    }
+    queue.push(data);
+    if (!scheduled) { scheduled = true; requestAnimationFrame(flush); }
   });
+
+  let seq = 0;
+  const callAsync = (method: string, args: any[]): Promise<any> => new Promise((resolve) => {
+    const fn = (sync as any)[method];
+    if (typeof fn !== 'function') { resolve({ ok: false, error: '当前宿主版本不支持异步导出，请升级 exe' }); return; }
+    const rid = 'x' + (++seq) + '-' + Date.now().toString(36);
+    pending.set(rid, resolve);
+    try { fn.apply(sync, args.concat([rid])); }
+    catch (err: any) { pending.delete(rid); resolve({ ok: false, error: (err && err.message) || String(err) }); }
+    setTimeout(() => {
+      if (pending.has(rid)) { pending.delete(rid); resolve({ ok: false, error: '导出超时，请重试' }); }
+    }, 120000);
+  });
+
+  const callJson = (method: string, args: any[]) => {
+    const fn = (sync as any)[method];
+    if (typeof fn !== 'function') return { ok: false, error: '当前宿主版本不支持该操作' };
+    try { return JSON.parse(fn.apply(sync, args)); } catch { return { ok: false, error: '宿主返回内容无法解析' }; }
+  };
+
+  const hasAsyncExport = typeof (sync as any).ExportCsvAsync === 'function';
+
   return {
     start: async (config) => JSON.parse(sync.Start(JSON.stringify(config))),
     stop: async () => { sync.Stop(); return true; },
@@ -62,8 +101,12 @@ function createWebView2Bridge(): BridgeApi | null {
     getGateway: async () => sync.GetGateway(),
     isAdmin: async () => !!sync.Admin(),
     relaunchAsAdmin: async () => JSON.parse(sync.RelaunchAsAdmin()),
-    exportCsv: async (tsFormat) => JSON.parse(sync.ExportCsv(tsFormat || 'yyyy-MM-dd HH:mm:ss.fff')),
-    exportText: async (text, fileName) => JSON.parse(sync.ExportText(text, fileName || 'AtkkPing-output.txt')),
+    exportCsv: async (tsFormat) => hasAsyncExport
+      ? callAsync('ExportCsvAsync', [tsFormat || 'yyyy-MM-dd HH:mm:ss.fff'])
+      : callJson('ExportCsv', [tsFormat || 'yyyy-MM-dd HH:mm:ss.fff']),
+    exportText: async (text, fileName) => hasAsyncExport
+      ? callAsync('ExportTextAsync', [text, fileName || 'AtkkPing-output.txt'])
+      : callJson('ExportText', [text, fileName || 'AtkkPing-output.txt']),
   };
 }
 
@@ -81,7 +124,7 @@ export const atkk: BridgeApi = window.atkk || createWebView2Bridge() || ({
   exeDir: async () => '',
   openLogFolder: async () => '',
   getLocalIp: async () => '127.0.0.1',
-  getVersion: async () => '1.1.0',
+  getVersion: async () => '1.3.1',
   getInterfaces: async () => [],
   getGateway: async () => '192.168.1.1',
   isAdmin: async () => false,
