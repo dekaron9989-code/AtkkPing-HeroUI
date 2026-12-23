@@ -260,6 +260,21 @@ html, body, #root {
   font-variant-numeric: tabular-nums;
 }
 
+/* ============ 全局取消动画与闪烁 ============ */
+*, *::before, *::after {
+  animation: none !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
+}
+
+/* ============ 全局字体尺寸优化（各页面统一放大偏小字号） ============ */
+.text-\[9px\], .text-\[9\.5px\] { font-size: 11px !important; }
+.text-\[10px\], .text-\[10\.5px\] { font-size: 11.5px !important; }
+.text-\[11px\], .text-\[11\.5px\] { font-size: 12.5px !important; }
+.text-\[12px\] { font-size: 13px !important; }
+.section-caption { font-size: 12.5px !important; letter-spacing: 0.04em; }
+.stat-tile .font-mono { letter-spacing: -0.01em; }
+
 /* ================= v1.1 横版工作区 ================= */
 .workspace {
   flex: 1;

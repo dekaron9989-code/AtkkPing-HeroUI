@@ -1,4 +1,4 @@
-﻿import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import {
   Button, Checkbox, Chip, Divider, Dropdown, DropdownItem, DropdownMenu,
@@ -11,7 +11,8 @@ import {
   Send, ShieldAlert, SlidersHorizontal, Sparkles, Square, Terminal, Timer, Trash2, WifiOff, X,
 } from 'lucide-react';
 import { atkk } from './bridge';
-import { TcpPanel, HttpPanel, MtrPanel, BatchPanel } from './Probes';
+import { TcpPanel, HttpPanel, MtrPanel, BatchPanel, SubnetPanel } from './Probes';
+import appIcon from '../assets/icon.png';
 
 type UiState = { paramsOpen: boolean; stopOpen: boolean };
 
@@ -96,8 +97,8 @@ const TS_FORMATS: { value: string; label: string }[] = [
 ];
 
 const fadeUp = {
-  hidden: { opacity: 0, y: 8 },
-  show: (i = 0) => ({ opacity: 1, y: 0, transition: { delay: i * 0.045, duration: 0.34, ease: [0.22, 1, 0.36, 1] } }),
+  hidden: { opacity: 1, y: 0 },
+  show: () => ({ opacity: 1, y: 0, transition: { duration: 0 } }),
 };
 
 function num(v: string, fallback = 0) {
@@ -288,15 +289,16 @@ export default function App() {
   const [filter, setFilter] = useState<'all' | 'reply' | 'timeout' | 'error'>('all');
   const [modal, setModal] = useState<null | 'dataSize' | 'pingLog' | 'notice' | 'about' | 'permission'>(null);
   const [localIp, setLocalIp] = useState('127.0.0.1');
-  const [version, setVersion] = useState('1.2.0');
+  const [version, setVersion] = useState('1.3.0');
   const [logPath, setLogPath] = useState('');
   const [ripple, setRipple] = useState<{ x: number; y: number; key: number } | null>(null);
   const [isAdmin, setIsAdmin] = useState<boolean | null>(null);
   const [permissionMsg, setPermissionMsg] = useState('');
   const [maximized, setMaximized] = useState(false);
   const [ctx, setCtx] = useState<CtxState>(null);
-  const [mode, setMode] = useState<'icmp' | 'tcp' | 'http' | 'mtr' | 'batch'>('icmp');
+  const [mode, setMode] = useState<'icmp' | 'tcp' | 'http' | 'mtr' | 'batch' | 'subnet'>('icmp');
   const [ifaces, setIfaces] = useState<{ name: string; description: string; ip: string }[]>([]);
+  const [gateway, setGateway] = useState('192.168.1.1');
   const lineId = useRef(0);
   const consoleRef = useRef<HTMLDivElement>(null);
 
@@ -321,6 +323,7 @@ export default function App() {
         });
         setLocalIp(await atkk.getLocalIp());
         setIfaces(await atkk.getInterfaces());
+        try { const gw = await atkk.getGateway(); if (gw) setGateway(gw); } catch {}
         setVersion(await atkk.getVersion());
         setIsAdmin(await atkk.isAdmin());
         setMaximized(await atkk.isMaximized());
@@ -426,7 +429,6 @@ export default function App() {
   };
   const handleRipple = (e: React.MouseEvent<HTMLButtonElement>) => {
     const r = e.currentTarget.getBoundingClientRect();
-    setRipple({ x: e.clientX - r.left, y: e.clientY - r.top, key: Date.now() });
     e.currentTarget.style.setProperty('--rx', `${e.clientX - r.left}px`);
     e.currentTarget.style.setProperty('--ry', `${e.clientY - r.top}px`);
   };
@@ -553,14 +555,7 @@ export default function App() {
       {/* ============ Title bar ============ */}
       <div className="titlebar" onMouseDown={startDrag}>
         <div className="flex items-center gap-2.5">
-          <motion.div
-            animate={{ rotate: status === 'running' ? 360 : 0 }}
-            transition={{ repeat: status === 'running' ? Infinity : 0, duration: 7, ease: 'linear' }}
-            className="relative flex h-8 w-8 items-center justify-center rounded-[10px] bg-gradient-to-br from-sky-500 via-blue-600 to-indigo-600 shadow-[0_4px_12px_-2px_rgba(22,119,255,0.55)]"
-          >
-            <Radar size={18} className="text-white" />
-            {status === 'running' && <span className="absolute inset-0 rounded-[10px] animate-pulse-ring ring-2 ring-blue-400/60" />}
-          </motion.div>
+          <img src={appIcon} alt="AtkkPing" draggable={false} className="h-8 w-8 rounded-[9px] object-contain shadow-[0_4px_12px_-3px_rgba(22,119,255,0.55)]" />
           <span className="text-[16px] font-extrabold tracking-wide text-slate-900">ATKKPING</span>
           <Chip size="sm" variant="flat" classNames={{ base: 'h-[20px] border border-blue-200 bg-blue-50 px-1.5', content: 'text-[10.5px] font-bold tracking-wide text-blue-600' }}>
             HeroUI
@@ -577,8 +572,8 @@ export default function App() {
             {status === 'running' ? (mode === 'icmp' ? `探测中 #${stats.sent}` : `探测中 · ${mode === 'http' ? 'HTTP' : mode.toUpperCase()}`) : status === 'stopped' ? '已停止' : '就绪'}
           </div>
           <div className="mr-1.5 flex items-center rounded-xl border border-slate-200/80 bg-white/80 p-0.5">
-            {([['icmp', 'ICMP Ping'], ['tcp', 'TCP'], ['http', 'HTTP(S)'], ['mtr', 'MTR'], ['batch', '批量']] as const).map(([k, label]) => (
-              <button key={k} title={k === 'mtr' ? '持续路由追踪' : k === 'batch' ? '批量 Ping / 主机清单' : k === 'tcp' ? 'TCP 端口连通探测' : k === 'http' ? 'HTTP / HTTPS 探测' : 'ICMP 丢包测试'}
+            {([['icmp', 'ICMP Ping'], ['tcp', 'TCP'], ['http', 'HTTP(S)'], ['mtr', 'Tracert'], ['subnet', '网段'], ['batch', '批量']] as const).map(([k, label]) => (
+              <button key={k} title={k === 'mtr' ? 'Tracert 路由追踪' : k === 'subnet' ? '网段 Ping（254 台主机方格图）' : k === 'batch' ? '批量 Ping / 主机清单' : k === 'tcp' ? 'TCP 端口连通探测' : k === 'http' ? 'HTTP / HTTPS 探测' : 'ICMP 丢包测试'}
                 onClick={() => { if (mode !== k) { atkk.stop(); setMode(k); } }}
                 className={`rounded-lg px-2.5 py-[5px] text-[11.5px] font-semibold transition ${mode === k ? 'bg-gradient-to-r from-blue-500 to-indigo-500 text-white shadow-sm' : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700'}`}>
                 {label}
@@ -661,10 +656,10 @@ export default function App() {
             </div>
             <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
               <span className="whitespace-nowrap text-[10.5px] text-slate-400">快速填入</span>
-              {['127.0.0.1', 'localhost', '192.168.1.1'].map((p) => (
-                <button key={p} onClick={() => patch({ host: p })}
+              {([['网关', gateway], ['百度', 'www.baidu.com']] as const).map(([label, p]) => (
+                <button key={label} onClick={() => patch({ host: p })} title={p}
                   className="rounded-md border border-slate-200 bg-slate-50 px-2 py-[2px] font-mono text-[11px] text-slate-500 transition hover:border-blue-300 hover:bg-blue-50 hover:text-blue-600">
-                  {p}
+                  {label}
                 </button>
               ))}
               <span className="ml-auto whitespace-nowrap font-mono text-[10.5px] text-slate-400">本机 {localIp}</span>
@@ -776,11 +771,6 @@ export default function App() {
 
             <div className="grid grid-cols-3 gap-1.5 min-[720px]:grid-cols-6">
               <StatTile label="抖动" value={ms2(stats.jitter)} unit={stats.jitter !== null ? 'ms' : ''} accent="text-sky-600" hint="相邻两次 RTT 差值绝对值的平均" pulseKey={stats.jitter} />
-              <StatTile label="标准差" value={ms2(stats.stddev)} unit={stats.stddev !== null ? 'ms' : ''} accent="text-slate-700" hint="RTT 波动幅度" pulseKey={stats.stddev} />
-              <StatTile label="P50" value={ms2(stats.p50)} unit={stats.p50 !== null ? 'ms' : ''} accent="text-cyan-600" hint="50% 的探测结果快于该值" />
-              <StatTile label="P90" value={ms2(stats.p90)} unit={stats.p90 !== null ? 'ms' : ''} accent="text-teal-600" hint="90% 的探测结果快于该值" />
-              <StatTile label="P95" value={ms2(stats.p95)} unit={stats.p95 !== null ? 'ms' : ''} accent="text-emerald-600" hint="95% 的探测结果快于该值" />
-              <StatTile label="P99" value={ms2(stats.p99)} unit={stats.p99 !== null ? 'ms' : ''} accent="text-orange-600" hint="99% 的探测结果快于该值" />
             </div>
 
             <Sparkline data={history} running={status === 'running'} />
@@ -795,9 +785,7 @@ export default function App() {
               ))}
               <div className="ml-auto flex items-center gap-[3px]">
                 {packetDots.map((state, i) => (
-                  <motion.span key={i} className={`packet-dot ${state === 'ok' ? 'ok' : state === 'bad' ? 'bad' : ''}`}
-                    animate={status === 'running' && i === (stats.sent % 20) ? { scale: [1, 1.55, 1] } : {}}
-                    transition={{ duration: 0.5, repeat: status === 'running' ? Infinity : 0 }} />
+                  <span key={i} className={`packet-dot ${state === 'ok' ? 'ok' : state === 'bad' ? 'bad' : ''}`} />
                 ))}
               </div>
             </div>
@@ -858,7 +846,7 @@ export default function App() {
           </motion.div>
         </main>
       </div>
-      ) : mode === 'tcp' ? (<TcpPanel ifaces={ifaces} />) : mode === 'http' ? (<HttpPanel ifaces={ifaces} />) : mode === 'mtr' ? (<MtrPanel />) : (<BatchPanel />)}
+      ) : mode === 'tcp' ? (<TcpPanel ifaces={ifaces} />) : mode === 'http' ? (<HttpPanel ifaces={ifaces} />) : mode === 'mtr' ? (<MtrPanel />) : mode === 'subnet' ? (<SubnetPanel localIp={localIp} />) : (<BatchPanel />)}
 
       {/* ============ Context Menu ============ */}
       <AnimatePresence>

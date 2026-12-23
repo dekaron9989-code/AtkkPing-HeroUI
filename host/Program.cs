@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -110,6 +110,7 @@ namespace AtkkPingHeroUI
         private readonly object recordsLock = new object();
         private readonly object helperLock = new object();
         private Process helperProc;
+        private Process mtrProc;
         private Thread worker;
         private volatile bool stopRequested;
 
@@ -175,7 +176,7 @@ namespace AtkkPingHeroUI
             return RuntimeDir();
         }
 
-        public string Version() { return "1.2.0"; }
+        public string Version() { return "1.3.0"; }
         public void Minimize() { if (form != null) form.WindowState = FormWindowState.Minimized; }
         public void Close() { if (form != null) form.BeginInvoke(new Action(delegate { form.Close(); })); }
         public bool IsMaximized() { return form != null && form.WindowState == FormWindowState.Maximized; }
@@ -188,7 +189,11 @@ namespace AtkkPingHeroUI
         {
             Emit("maximized", new Dictionary<string, object> { { "value", maximized } });
         }
-        public void Stop() { stopRequested = true; }
+        public void Stop()
+        {
+            stopRequested = true;
+            try { if (mtrProc != null && !mtrProc.HasExited) mtrProc.Kill(); } catch { }
+        }
 
         public void OpenLogFolder()
         {
@@ -212,6 +217,26 @@ namespace AtkkPingHeroUI
         }
 
         public string LocalIp() { return GetLocalIp(); }
+        public string GetGateway()
+        {
+            try
+            {
+                foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    foreach (var gw in ni.GetIPProperties().GatewayAddresses)
+                    {
+                        if (gw.Address != null && gw.Address.AddressFamily == AddressFamily.InterNetwork)
+                        {
+                            var ip = gw.Address.ToString();
+                            if (ip != "0.0.0.0") return ip;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return "192.168.1.1";
+        }
 
         /* ---------------- 权限 ---------------- */
 
@@ -499,6 +524,7 @@ namespace AtkkPingHeroUI
                 if (mode == "tcp") RunTcp(cfg);
                 else if (mode == "http" || mode == "https") RunHttp(cfg);
                 else if (mode == "mtr") RunMtr(cfg);
+                else if (mode == "subnet") RunSubnet(cfg);
                 else if (mode == "batch") RunBatch(cfg);
                 else RunPing(cfg);
             });
@@ -534,6 +560,12 @@ namespace AtkkPingHeroUI
         private static string ValidateProbe(Dictionary<string, object> c, string mode)
         {
             if (mode == "batch") return null;
+            if (mode == "subnet")
+            {
+                string b = GetStr(c, "base", "").Trim();
+                if (b.Split('.').Length != 3) return "网段格式示例：192.168.1（将探测 192.168.1.1 ~ 254）。";
+                return null;
+            }
             if (string.IsNullOrWhiteSpace(GetStr(c, "host", ""))) return "请输入目标主机 IP 地址或主机名。";
             int interval = GetInt(c, "interval", 1000);
             if (interval < 50 || interval > 60000) return "探测间隔需在 50 ~ 60000 毫秒之间。";
@@ -545,14 +577,6 @@ namespace AtkkPingHeroUI
             if (mode == "mtr" && (GetInt(c, "maxHops", 30) < 1 || GetInt(c, "maxHops", 30) > 64)) return "最大跳数需在 1 ~ 64 之间。";
             return null;
         }
-
-        private static void SleepWhile(int ms)
-        {
-            var until = Stopwatch.GetTimestamp() + (long)(ms / 1000.0 * Stopwatch.Frequency);
-            while (!StopRequestedStatic && Stopwatch.GetTimestamp() < until) Thread.Sleep(25);
-        }
-
-        private static bool StopRequestedStatic { get { return false; } }
 
         private static Socket ConnectSocket(string host, int port, int timeout, string sourceIp, out string ip, out int ms, out string error)
         {
@@ -703,9 +727,8 @@ namespace AtkkPingHeroUI
                     seq++;
                     string ip, error; int tcpMs;
                     Socket sock = ConnectSocket(host, port, timeout, sourceIp, out ip, out tcpMs, out error);
-                    int tlsMs = 0, ttfbMs = 0, totalMs = tcpMs, code = 0, statusLine = 0;
-                    string statusText = "";
-                    bool ok = false;
+            int tlsMs = 0, ttfbMs = 0, totalMs = tcpMs, code = 0;
+            string statusText = "";
                     if (sock == null)
                     {
                         Emit("line", new Dictionary<string, object> { { "line", string.Format("#{0} {1} 连接失败 {2}:{3} — {4}", seq, scheme.ToUpperInvariant(), host, port, error) }, { "level", "timeout" }, { "seq", seq }, { "rtt", null }, { "size", null }, { "tooLate", false } });
@@ -759,7 +782,6 @@ namespace AtkkPingHeroUI
                             var parts = firstLine.Split(' ');
                             if (parts.Length >= 2) int.TryParse(parts[1], out code);
                             if (code == 0) throw new Exception("未收到有效 HTTP 响应");
-                            ok = true;
                             received++;
                             lastCode = code;
                             if (totalMs < min) min = totalMs;
@@ -811,26 +833,106 @@ namespace AtkkPingHeroUI
                 while (!stopRequested)
                 {
                     cycle++;
-                    for (int hop = 1; hop <= maxHops && !stopRequested; hop++)
+                    var psi = new ProcessStartInfo("tracert.exe", "-d -h " + maxHops + " -w " + timeout + " " + host);
+                    psi.UseShellExecute = false;
+                    psi.CreateNoWindow = true;
+                    psi.RedirectStandardOutput = true;
+                    psi.RedirectStandardError = true;
+                    try { psi.StandardOutputEncoding = Encoding.GetEncoding(936); psi.StandardErrorEncoding = Encoding.GetEncoding(936); } catch { }
+                    string destIp = "";
+                    try { IPAddress da; if (IPAddress.TryParse(host, out da)) destIp = da.ToString(); else { var rs = Dns.GetHostAddresses(host); foreach (var a in rs) if (a.AddressFamily == AddressFamily.InterNetwork) { destIp = a.ToString(); break; } } } catch { }
+                    mtrProc = Process.Start(psi);
+                    string errText = "";
+                    int exitCode = 0;
+                    try
                     {
-                        uint status = 11050, rtt = 0; int rtl = 0, rbytes = 0; string address = "", error = "";
-                        Dictionary<string, object> res = null;
-                        try { res = Echo(host, timeout, (byte)hop, false, 32, out status, out rtt, out rtl, out rbytes, out address, out error); } catch { }
-                        if (res == null) { address = ""; error = error ?? "probe failed"; }
-                        int st = (int)status;
-                        bool reached = st == 0;
-                        bool hopAlive = reached || (st == 11013 && !string.IsNullOrEmpty(address));
-                        Emit("mtr", new Dictionary<string, object>
+                        string line;
+                        var reHop = new System.Text.RegularExpressions.Regex(@"^\s*(\d+)\s+(.*)$");
+                        var reMs = new System.Text.RegularExpressions.Regex(@"(<\s*)?(\d+)\s*ms", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                        var reIp = new System.Text.RegularExpressions.Regex(@"\b(\d{1,3}(?:\.\d{1,3}){3})\b");
+                        while ((line = mtrProc.StandardOutput.ReadLine()) != null)
                         {
-                            { "cycle", cycle }, { "hop", hop }, { "address", address ?? "" },
-                            { "rtt", hopAlive ? (object)(int)rtt : null }, { "reached", reached }, { "status", st },
-                            { "error", error ?? "" }, { "maxHops", maxHops }
-                        });
-                        if (reached) break;
-                        Thread.Sleep(15);
+                            if (stopRequested) break;
+                            var mh = reHop.Match(line);
+                            if (!mh.Success) continue;
+                            int hop = int.Parse(mh.Groups[1].Value);
+                            if (hop < 1 || hop > maxHops) continue;
+                            string rest = mh.Groups[2].Value;
+                            var mm = reMs.Match(rest);
+                            var mi = reIp.Match(rest);
+                            int? rttVal = null;
+                            if (mm.Success) rttVal = int.Parse(mm.Groups[2].Value);
+                            string address = mi.Success ? mi.Groups[1].Value : "";
+                            bool reached = !string.IsNullOrEmpty(destIp) && address == destIp && rttVal.HasValue;
+                            Emit("mtr", new Dictionary<string, object>
+                            {
+                                { "cycle", cycle }, { "hop", hop }, { "address", address },
+                                { "rtt", rttVal.HasValue ? (object)rttVal.Value : null }, { "reached", reached },
+                                { "status", rttVal.HasValue ? (address == destIp ? 0 : 11013) : 11010 },
+                                { "error", rttVal.HasValue ? "" : "请求超时" }, { "maxHops", maxHops }
+                            });
+                        }
+                        if (!stopRequested)
+                        {
+                            try { errText = mtrProc.StandardError.ReadToEnd(); } catch { }
+                            try { mtrProc.WaitForExit(1500); exitCode = mtrProc.ExitCode; } catch { }
+                        }
+                    }
+                    finally
+                    {
+                        try { if (mtrProc != null && !mtrProc.HasExited) mtrProc.Kill(); } catch { }
+                        mtrProc = null;
+                    }
+                    if (!stopRequested && exitCode != 0)
+                    {
+                        string msg = (errText ?? "").Trim();
+                        if (msg.Length > 300) msg = msg.Substring(0, 300);
+                        Emit("mtrError", new Dictionary<string, object> { { "message", string.IsNullOrEmpty(msg) ? ("tracert 执行失败（退出码 " + exitCode + "）") : msg } });
                     }
                     Emit("mtrCycle", new Dictionary<string, object> { { "cycle", cycle } });
                     for (int w = 0; w < interval && !stopRequested; w += 25) Thread.Sleep(Math.Min(25, interval - w));
+                }
+            }
+            finally
+            {
+                Emit("status", new Dictionary<string, object> { { "status", "stopped" }, { "reason", stopRequested ? "manual" : "completed" }, { "logPath", "" } });
+            }
+        }
+
+        private void RunSubnet(Dictionary<string, object> cfg)
+        {
+            string baseIp = GetStr(cfg, "base", "").Trim();
+            int timeout = Math.Max(100, Math.Min(10000, GetInt(cfg, "timeout", 500)));
+            int interval = Math.Max(500, GetInt(cfg, "interval", 5000));
+            Emit("status", new Dictionary<string, object> { { "status", "running" }, { "logPath", "" } });
+            try
+            {
+                while (!stopRequested)
+                {
+                    long roundStart = Stopwatch.GetTimestamp();
+                    var roundResults = new List<Dictionary<string, object>>();
+                    var roundLock = new object();
+                    System.Threading.Tasks.Parallel.For(1, 255, new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = 32 }, i =>
+                    {
+                        if (stopRequested) return;
+                        string ip = baseIp + "." + i;
+                        uint status = 11050, rtt = 0; int rtl = 0, rbytes = 0; string address = "", error = "";
+                        bool ok = false;
+                        try
+                        {
+                            var res = Echo(ip, timeout, 64, false, 32, out status, out rtt, out rtl, out rbytes, out address, out error);
+                            ok = res != null && GetBool(res, "ok", false);
+                        }
+                        catch { }
+                        var cell = new Dictionary<string, object> { { "ip", ip }, { "octet", i }, { "ok", ok }, { "rtt", ok ? (object)(int)rtt : null } };
+                        lock (roundLock) { roundResults.Add(cell); }
+                    });
+                    roundResults.Sort(delegate(Dictionary<string, object> a, Dictionary<string, object> b) { return ((int)a["octet"]).CompareTo((int)b["octet"]); });
+                    Emit("subnetBatch", new Dictionary<string, object> { { "cells", roundResults } });
+                    Emit("subnetCycle", new Dictionary<string, object> { { "time", Ts(DateTime.Now) } });
+                    int elapsed = (int)((Stopwatch.GetTimestamp() - roundStart) * 1000L / Stopwatch.Frequency);
+                    int rest = interval - elapsed;
+                    for (int w = 0; w < rest && !stopRequested; w += 25) Thread.Sleep(Math.Min(25, rest - w));
                 }
             }
             finally
@@ -862,7 +964,7 @@ namespace AtkkPingHeroUI
             {
                 states.Add(new Dictionary<string, object>
                 {
-                    { "host", GetStr(t, "host", "").Trim() }, { "note", GetStr(t, "note", "") }, { "group", GetStr(t, "group", "") },
+                    { "id", GetStr(t, "id", GetStr(t, "host", "")) }, { "host", GetStr(t, "host", "").Trim() }, { "note", GetStr(t, "note", "") }, { "group", GetStr(t, "group", "") },
                     { "sent", 0 }, { "received", 0 }, { "timeouts", 0 }, { "errors", 0 }, { "min", int.MaxValue }, { "max", 0 }, { "sum", 0.0 }, { "last", (int?)null }
                 });
             }
@@ -898,7 +1000,7 @@ namespace AtkkPingHeroUI
                         int received = (int)st["received"];
                         Emit("batch", new Dictionary<string, object>
                         {
-                            { "host", host }, { "note", st["note"] }, { "group", st["group"] },
+                            { "id", st["id"] }, { "host", host }, { "note", st["note"] }, { "group", st["group"] },
                             { "ok", ok }, { "timedOut", timedOut }, { "rtt", ok ? (object)(int)rtt : null },
                             { "address", address ?? "" }, { "error", error ?? "" }, { "seq", round },
                             { "sent", sent }, { "received", received }, { "timeouts", st["timeouts"] }, { "errors", st["errors"] },
@@ -1517,6 +1619,18 @@ namespace AtkkPingHeroUI
                     };
                     WebView.CoreWebView2.SetVirtualHostNameToFolderMapping("atkkping.local", wwwRoot, CoreWebView2HostResourceAccessKind.Allow);
                     WebView.CoreWebView2.Navigate("http://atkkping.local/index.html");
+                    WebView.CoreWebView2.NavigationCompleted += async (s4, e4) =>
+                    {
+                        try
+                        {
+                            var tab = Environment.GetEnvironmentVariable("ATKK_TAB");
+                            if (!string.IsNullOrEmpty(tab))
+                            {
+                                await WebView.CoreWebView2.ExecuteScriptAsync("(function(){var bs=[].slice.call(document.querySelectorAll('button'));var b=bs.find(function(x){return x.textContent.indexOf('" + tab + "')>=0;});if(b){b.click();}})();");
+                            }
+                        }
+                        catch { }
+                    };
                 }
                 catch (Exception ex)
                 {
@@ -1644,9 +1758,18 @@ namespace AtkkPingHeroUI
         [STAThread]
         private static void Main(string[] args)
         {
+            bool createdNew;
+            using (var mutex = new Mutex(true, "Global\\AtkkPingHeroUI_SingleInstance_v1", out createdNew))
+            {
+                if (!createdNew)
+                {
+                    MessageBox.Show("AtkkPing HeroUI 已在运行中。", "AtkkPing HeroUI", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    return;
+                }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             Application.Run(new MainForm());
+            }
         }
     }
 }

@@ -44,6 +44,20 @@ namespace AtkkPingHeroUI.SingleFile
             }
             if (dir == null) throw new UnauthorizedAccessException("无法创建运行时解压目录。");
 
+            try
+            {
+                string tempRoot = Path.GetTempPath();
+                string currentName = Path.GetFileName(dir);
+                foreach (var old in Directory.GetDirectories(tempRoot, "AtkkPingHeroUI_*"))
+                {
+                    if (!string.Equals(Path.GetFileName(old), currentName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        try { Directory.Delete(old, true); } catch { }
+                    }
+                }
+            }
+            catch { }
+
             foreach (string name in asm.GetManifestResourceNames())
             {
                 string rel = name;
