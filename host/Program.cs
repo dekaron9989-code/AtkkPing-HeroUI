@@ -1486,6 +1486,9 @@ namespace AtkkPingHeroUI
             int timeout = Math.Max(200, Math.Min(5000, GetInt(cfg, "timeout", 1000)));
             int interval = Math.Max(200, GetInt(cfg, "interval", 1000));
             int probes = Math.Max(1, Math.Min(5, GetInt(cfg, "probesPerHop", 1)));
+            /* 轮次：默认 3 轮；0 或负数 = 一直跑 */
+            int wantCycles = GetInt(cfg, "count", 3);
+            int maxCycles = wantCycles <= 0 ? int.MaxValue : Math.Max(1, wantCycles);
             bool resolveNames = GetBool(cfg, "resolveNames", true);
             var alertCfg = GetObj(cfg, "alert");
 
@@ -1517,7 +1520,7 @@ namespace AtkkPingHeroUI
             try
             {
                 int cycle = 0;
-                while (!stopRequested)
+                while (!stopRequested && cycle < maxCycles)
                 {
                     cycle++;
                     long roundStart = Stopwatch.GetTimestamp();
@@ -1777,11 +1780,16 @@ namespace AtkkPingHeroUI
             string baseIp = GetStr(cfg, "base", "").Trim();
             int timeout = Math.Max(300, Math.Min(10000, GetInt(cfg, "timeout", 500)));
             int interval = Math.Max(500, GetInt(cfg, "interval", 5000));
+            /* 轮次：默认扫 3 轮；0 或负数 = 一直扫到手动停止 */
+            int wantRounds = GetInt(cfg, "count", 3);
+            int maxRounds = wantRounds <= 0 ? int.MaxValue : Math.Max(1, wantRounds);
             Emit("status", new Dictionary<string, object> { { "status", "running" }, { "logPath", "" } });
             try
             {
-                while (!stopRequested)
+                int rounds = 0;
+                while (!stopRequested && rounds < maxRounds)
                 {
+                    rounds++;
                     long roundStart = Stopwatch.GetTimestamp();
                     var roundResults = new List<Dictionary<string, object>>();
                     var roundLock = new object();
@@ -1809,7 +1817,7 @@ namespace AtkkPingHeroUI
                     });
                     roundResults.Sort(delegate(Dictionary<string, object> a, Dictionary<string, object> b) { return ((int)a["octet"]).CompareTo((int)b["octet"]); });
                     Emit("subnetBatch", new Dictionary<string, object> { { "cells", roundResults } });
-                    Emit("subnetCycle", new Dictionary<string, object> { { "time", Ts(DateTime.Now) } });
+                    Emit("subnetCycle", new Dictionary<string, object> { { "time", Ts(DateTime.Now) }, { "round", rounds } });
                     int elapsed = (int)((Stopwatch.GetTimestamp() - roundStart) * 1000L / Stopwatch.Frequency);
                     int rest = interval - elapsed;
                     for (int w = 0; w < rest && !stopRequested; w += 25) Thread.Sleep(Math.Min(25, rest - w));
@@ -2110,6 +2118,112 @@ namespace AtkkPingHeroUI
             }
         }
 
+        /// <summary>
+        /// 指定源 IP 的 ICMP Echo：System.Net.NetworkInformation.Ping 不能绑源地址，
+        /// 这里走 Raw ICMP 自己发包收包（需要管理员权限）。目标为 IPv6 或源 IP 非法时退回普通 Echo。
+        /// </summary>
+        private static int icmpSeqSeed = 0;
+
+        internal static Dictionary<string, object> EchoViaSource(string host, int timeout, byte ttl, bool df, int size, string sourceIp,
+            out uint status, out uint rtt, out int replyTtl, out int replyBytes, out string address, out string error)
+        {
+            status = 11050; rtt = 0; replyTtl = 0; replyBytes = 0; address = ""; error = "";
+            IPAddress target, src;
+            if (!TryResolve(host, out target))
+            {
+                status = 11003; error = "无法解析目标主机 " + host;
+                return EchoResult(false, false, true, false, status, error, size);
+            }
+            address = target.ToString();
+            if (target.AddressFamily != AddressFamily.InterNetwork
+                || !IPAddress.TryParse(sourceIp, out src)
+                || src.AddressFamily != AddressFamily.InterNetwork)
+            {
+                /* 源 IP 不适用于该目标（例如目标是 IPv6）：退回系统默认出口 */
+                return Echo(host, timeout, ttl, df, size, out status, out rtt, out replyTtl, out replyBytes, out address, out error);
+            }
+
+            int payloadSize = Math.Max(0, Math.Min(65000, size));
+            int packetSize = 8 + payloadSize;
+            byte[] packet = new byte[packetSize];
+            packet[0] = 8; packet[1] = 0; packet[2] = 0; packet[3] = 0;
+            int id = (Environment.TickCount & 0x7FFF) | 0x100;
+            int seq = Interlocked.Increment(ref icmpSeqSeed) & 0xFFFF;
+            packet[4] = (byte)(id >> 8); packet[5] = (byte)(id & 0xFF);
+            packet[6] = (byte)(seq >> 8); packet[7] = (byte)(seq & 0xFF);
+            for (int i = 8; i < packetSize; i++) packet[i] = (byte)(97 + ((i - 8) % 26));
+            /* ICMP 校验和：按 16 位求和取反 */
+            int sum = 0;
+            for (int i = 0; i < packetSize; i += 2)
+            {
+                int hi = packet[i];
+                int lo = i + 1 < packetSize ? packet[i + 1] : 0;
+                sum += (hi << 8) | lo;
+            }
+            while ((sum >> 16) != 0) sum = (sum & 0xFFFF) + (sum >> 16);
+            sum = ~sum & 0xFFFF;
+            packet[2] = (byte)(sum >> 8); packet[3] = (byte)(sum & 0xFF);
+
+            try
+            {
+                using (var sock = new Socket(AddressFamily.InterNetwork, SocketType.Raw, ProtocolType.Icmp))
+                {
+                    sock.Bind(new IPEndPoint(src, 0));
+                    sock.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.IpTimeToLive, Math.Max(1, (int)ttl));
+                    if (df)
+                    {
+                        try { sock.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.DontFragment, true); } catch { }
+                    }
+                    sock.ReceiveTimeout = Math.Max(1, timeout);
+                    var sw = Stopwatch.StartNew();
+                    sock.SendTo(packet, new IPEndPoint(target, 0));
+                    var buf = new byte[65536];
+                    EndPoint from = new IPEndPoint(IPAddress.Any, 0);
+                    while (sw.ElapsedMilliseconds < Math.Max(1, timeout))
+                    {
+                        int n;
+                        try { n = sock.ReceiveFrom(buf, ref from); }
+                        catch (SocketException re)
+                        {
+                            if (re.SocketErrorCode == SocketError.TimedOut) break;
+                            throw;
+                        }
+                        if (n < 28) continue;
+                        int ihl = (buf[0] & 0x0F) * 4;
+                        if (n < ihl + 8) continue;
+                        if (buf[ihl] != 0) continue; /* 只要 Echo Reply */
+                        int rid = (buf[ihl + 4] << 8) | buf[ihl + 5];
+                        int rseq = (buf[ihl + 6] << 8) | buf[ihl + 7];
+                        if (rid != id || rseq != seq) continue;
+                        rtt = (uint)sw.ElapsedMilliseconds;
+                        replyTtl = buf[8];
+                        replyBytes = payloadSize;
+                        var ep = from as IPEndPoint;
+                        if (ep != null) address = ep.Address.ToString();
+                        status = 0;
+                        return EchoResult(true, false, false, false, 0, "", size);
+                    }
+                    status = 11010; error = "请求超时（源 IP " + src + "）";
+                    return EchoResult(false, true, false, false, status, error, size);
+                }
+            }
+            catch (SocketException se)
+            {
+                if (se.SocketErrorCode == SocketError.AccessDenied)
+                {
+                    status = 5; error = "权限不足：指定源网卡发包需要管理员权限，请以管理员身份运行";
+                    return EchoResult(false, false, false, true, 5, error, size);
+                }
+                status = 11050; error = "网络错误：" + se.Message;
+                return EchoResult(false, false, false, false, status, error, size);
+            }
+            catch (Exception ex)
+            {
+                status = 11050; error = "探测失败：" + ex.Message;
+                return EchoResult(false, false, false, false, status, error, size);
+            }
+        }
+
         /* ---------------- 统计计算 ---------------- */
 
         private static object PercentileOf(List<int> sorted, double p)
@@ -2228,6 +2342,9 @@ namespace AtkkPingHeroUI
                 }
             }
 
+            /* 源网卡 / 源 IP：留空走系统默认路由；指定后走 Raw ICMP 绑定该地址发包 */
+            string icmpSourceIp = GetStr(cfg, "sourceIp", "").Trim();
+
             var st = new RunState();
             st.Reset(DateTime.Now);
             int consecutiveTimeouts = 0, totalTimeouts = 0;
@@ -2288,7 +2405,9 @@ namespace AtkkPingHeroUI
 
                     long t0 = Stopwatch.GetTimestamp();
                     uint status; uint rtt; int replyTtl; int replyBytes; string address; string error;
-                    var res = Echo(host, timeout, ttl, df, size, out status, out rtt, out replyTtl, out replyBytes, out address, out error);
+                    var res = string.IsNullOrWhiteSpace(icmpSourceIp)
+                        ? Echo(host, timeout, ttl, df, size, out status, out rtt, out replyTtl, out replyBytes, out address, out error)
+                        : EchoViaSource(host, timeout, ttl, df, size, icmpSourceIp, out status, out rtt, out replyTtl, out replyBytes, out address, out error);
                     st.Sent++;
                     bool ok = GetBool(res, "ok", false);
                     bool timedOut = GetBool(res, "timedOut", false);

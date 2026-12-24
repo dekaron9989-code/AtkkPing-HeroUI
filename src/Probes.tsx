@@ -29,7 +29,7 @@ function Label({ children }: { children: React.ReactNode }) {
   return <div className="mb-1.5 text-[11.5px] text-slate-500">{children}</div>;
 }
 
-function SourceSelect({ ifaces, value, onChange }: { ifaces: Iface[]; value: string; onChange: (v: string) => void }) {
+export function SourceSelect({ ifaces, value, onChange }: { ifaces: Iface[]; value: string; onChange: (v: string) => void }) {
   return (
     <select value={value} onChange={(e) => onChange(e.target.value)}
       className="h-8 w-full rounded-lg border border-slate-200 bg-white px-2 text-[12px] text-slate-700 outline-none focus:border-blue-500">
@@ -322,6 +322,7 @@ export function SubnetPanel({ localIp }: { localIp: string }) {
   const [base, setBase] = useState(defaultBase);
   const [timeout, setTimeout_] = useState(500);
   const [interval, setInterval_] = useState(5000);
+  const [roundsLimit, setRoundsLimit] = useState(3);
   const [running, setRunning] = useState(false);
   const [cells, setCells] = useState<Record<number, Cell>>({});
   const [lastRound, setLastRound] = useState('');
@@ -353,7 +354,7 @@ export function SubnetPanel({ localIp }: { localIp: string }) {
     const b = cleanBase();
     if (b.split('.').length !== 3) { addToast({ title: '网段格式示例：192.168.1', color: 'warning', timeout: 2500 }); return; }
     setCells({}); setRounds(0); setLastRound('');
-    const r = await atkk.start({ mode: 'subnet', base: b, timeout, interval });
+    const r = await atkk.start({ mode: 'subnet', base: b, timeout, interval, count: roundsLimit });
     if (r && !r.ok) addToast({ title: '无法开始', description: r.error, color: 'danger', timeout: 3000 });
   };
   const stop = async () => { await atkk.stop(); };
@@ -371,6 +372,7 @@ export function SubnetPanel({ localIp }: { localIp: string }) {
         <div className="grid grid-cols-2 gap-3">
           <div><Label>单机超时</Label><Num value={timeout} onChange={setTimeout_} min={100} max={10000} w="w-full" suffix="ms" /></div>
           <div><Label>轮询间隔</Label><Num value={interval} onChange={setInterval_} min={500} max={60000} w="w-full" suffix="ms" /></div>
+          <div className="col-span-2"><Label>轮次（0 = 一直扫）</Label><Num value={roundsLimit} onChange={setRoundsLimit} min={0} max={999} w="w-full" suffix="轮" /></div>
         </div>
         <ProbeAction running={running} onStart={go} onStop={stop} />
         <div className="grid grid-cols-2 gap-2">
@@ -482,6 +484,7 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
   const [timeout, setTimeout_] = useState(1000);
   const [interval, setInterval_] = useState(1000);
   const [probes, setProbes] = useState(1);
+  const [cyclesLimit, setCyclesLimit] = useState(3);
   const [names, setNames] = useState(true);
   const [alertOn, setAlertOn] = useState(false);
   const [alertLoss, setAlertLoss] = useState(20);
@@ -532,7 +535,7 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
   const go = async () => {
     setHops({}); setCycle(0); setErrorMsg(''); setTarget(''); setRouteNote('');
     const alert = alertOn ? { enabled: true, lossPct: alertLoss, rttMs: alertRtt } : { enabled: false };
-    const r = await atkk.start({ mode: 'mtr', host: host.trim(), maxHops, timeout, interval, probesPerHop: probes, resolveNames: names, alert });
+    const r = await atkk.start({ mode: 'mtr', host: host.trim(), maxHops, timeout, interval, probesPerHop: probes, resolveNames: names, alert, count: cyclesLimit });
     if (r && !r.ok) addToast({ title: '无法开始', description: r.error, color: 'danger', timeout: 4000 });
   };
   const stop = async () => { await atkk.stop(); };
@@ -578,6 +581,7 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
           <div><Label>超时</Label><Num value={timeout} onChange={setTimeout_} min={200} max={10000} w="w-full" suffix="ms" /></div>
           <div><Label>每跳采样</Label><Num value={probes} onChange={setProbes} min={1} max={5} w="w-full" suffix="次" /></div>
           <div><Label>轮询间隔</Label><Num value={interval} onChange={setInterval_} min={200} max={60000} w="w-full" suffix="ms" /></div>
+          <div className="col-span-2"><Label>轮次（0 = 一直跑）</Label><Num value={cyclesLimit} onChange={setCyclesLimit} min={0} max={999} w="w-full" suffix="轮" /></div>
         </div>
         <label className="flex items-center gap-2 text-[12px] text-slate-600">
           <input type="checkbox" checked={names} onChange={(e) => setNames(e.target.checked)} /> 反向解析主机名（PTR）

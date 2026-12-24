@@ -11,16 +11,17 @@ import {
   Send, ShieldAlert, SlidersHorizontal, Sparkles, Square, Terminal, Timer, Trash2, WifiOff, X,
 } from 'lucide-react';
 import { atkk } from './bridge';
-import { TcpPanel, HttpPanel, MtrPanel, BatchPanel, SubnetPanel } from './Probes';
+import { TcpPanel, HttpPanel, MtrPanel, BatchPanel, SubnetPanel, SourceSelect } from './Probes';
 import { MultiPanel } from './MultiPanel';
 import { IpLookupModal } from './IpLookup';
 import { Timeline } from './Timeline';
 import appIcon from '../assets/icon.png';
 
-type UiState = { paramsOpen: boolean; stopOpen: boolean; alertOpen?: boolean };
+type UiState = { paramsOpen: boolean; stopOpen: boolean; alertOpen?: boolean; mode?: string };
 
 type Config = {
   host: string;
+  sourceIp: string;
   interval: number;
   ignoreInterval: boolean;
   count: number;
@@ -66,6 +67,7 @@ type HistoryPoint = { seq: number; rtt: number | null; size: number };
 
 const DEFAULT_CONFIG: Config = {
   host: '',
+  sourceIp: '',
   interval: 1000,
   ignoreInterval: false,
   count: 4,
@@ -295,9 +297,12 @@ export default function App() {
           ...DEFAULT_CONFIG, ...saved,
           stopOn: { ...DEFAULT_CONFIG.stopOn, ...(saved.stopOn || {}) },
           stopAfterSeconds: { ...DEFAULT_CONFIG.stopAfterSeconds, ...(saved.stopAfterSeconds || {}) },
+          sourceIp: saved.sourceIp || '',
           logSettings: { ...DEFAULT_CONFIG.logSettings, ...(saved.logSettings || {}) },
           ui: { ...DEFAULT_CONFIG.ui, ...(saved.ui || {}) },
         });
+        const savedMode = (saved.ui && (saved.ui as any).mode) || '';
+        if (['icmp', 'tcp', 'http', 'mtr', 'batch', 'subnet', 'multi'].indexOf(savedMode) >= 0) setMode(savedMode);
         setLocalIp(await atkk.getLocalIp());
         setIfaces(await atkk.getInterfaces());
         try { const gw = await atkk.getGateway(); if (gw) setGateway(gw); } catch {}
@@ -614,7 +619,7 @@ export default function App() {
           <div className="mr-1.5 flex items-center rounded-xl border border-slate-200/80 bg-white/80 p-0.5">
             {([['icmp', 'ICMP Ping'], ['mtr', 'Tracert'], ['multi', '多目标'], ['tcp', 'TCP'], ['http', 'HTTP(S)'], ['subnet', '网段'], ['batch', '批量']] as const).map(([k, label]) => (
               <button key={k} title={k === 'multi' ? '多目标并行 Ping（最多 64 个）' : k === 'mtr' ? 'Tracert 路由追踪' : k === 'subnet' ? '网段 Ping（254 台主机方格图）' : k === 'batch' ? '批量 Ping / 主机清单' : k === 'tcp' ? 'TCP 端口连通探测' : k === 'http' ? 'HTTP / HTTPS 探测' : 'ICMP 丢包测试'}
-                onClick={() => { if (mode !== k) { atkk.stop(); setStatus('idle'); setCtx(null); setMode(k); } }}
+                onClick={() => { if (mode !== k) { atkk.stop(); setStatus('idle'); setCtx(null); setMode(k); patchNested('ui', { mode: k } as any); } }}
                 className={`rounded-lg px-2.5 py-[5px] text-[11.5px] font-semibold transition ${mode === k ? 'bg-gradient-to-r from-blue-500 to-indigo-500 text-white shadow-sm' : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700'}`}>
                 {label}
               </button>
@@ -750,6 +755,11 @@ export default function App() {
                 <span title="Don't Fragment：禁止路由器把数据包分片。数据包大于路径 MTU 时会被直接丢弃并返回「数据包过大」，配合增大数据量可探测路径 MTU。">
                   <Chk checked={config.df} onChange={(v) => patch({ df: v })}>不分割数据包</Chk>
                 </span>
+              </div>
+              <div>
+                <div className="mb-1 text-[11.5px] text-slate-500">源网卡 / 源 IP（多网卡出口选择）</div>
+                <SourceSelect ifaces={ifaces} value={config.sourceIp || ''} onChange={(v) => patch({ sourceIp: v })} />
+                {!!config.sourceIp && <div className="mt-1 text-[10px] leading-relaxed text-amber-600">指定源地址后走 Raw ICMP 发包，需要管理员权限。</div>}
               </div>
               <div className="flex items-center gap-2">
                 <span className="w-[30px] shrink-0 text-[12px] text-slate-500">TTL</span>
@@ -1117,26 +1127,34 @@ export default function App() {
       </Modal>
 
       {/* ============ About ============ */}
-      <Modal isOpen={modal === 'about'} onOpenChange={(o) => !o && setModal(null)} placement="center" backdrop="opaque"
-        classNames={{ base: 'w-[420px] max-w-[92vw]', backdrop: 'bg-slate-900/30' }}>
-        <ModalContent className="rounded-2xl border border-slate-200 bg-white shadow-2xl">
-          <ModalHeader className="flex items-center gap-2 pb-1.5 text-[15px] font-bold text-slate-900"><Sparkles size={16} className="text-blue-500" /> 关于 ATKKPING</ModalHeader>
-          <ModalBody className="gap-2 py-1.5 text-[13px] leading-relaxed text-slate-600">
+      {/* 关于：不用 HeroUI Modal（它的 presence/measure 在 WebView2 下会闪一帧），
+          直接静态遮罩 + 固定宽度卡片，打开即成型，零动画零重绘。 */}
+      {modal === 'about' && (
+        <div className="about-mask" onClick={() => setModal(null)}>
+          <div className="about-card" onClick={(e) => e.stopPropagation()}>
+            <div className="mb-1 flex items-center gap-2 text-[14.5px] font-bold text-slate-900">
+              <Sparkles size={15} className="text-blue-500" /> 关于 ATKKPING
+              <button className="ml-auto rounded-md px-1.5 text-[15px] leading-none text-slate-400 hover:text-slate-600" onClick={() => setModal(null)}>×</button>
+            </div>
             <div className="flex items-center gap-2.5">
-              <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500 to-indigo-600 shadow-btn"><Radar size={22} className="text-white" /></div>
+              <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500 to-indigo-600"><Radar size={22} className="text-white" /></div>
               <div>
                 <div className="text-[16px] font-extrabold text-slate-900">ATKKPING <span className="text-blue-600">HeroUI</span></div>
                 <div className="font-mono text-[11px] text-slate-400">v{version} · Ping Tool for Network Devices</div>
               </div>
             </div>
-            <Divider className="bg-slate-100" />
-            <p>v1.4.2 · TCP 端口范围扫描 + 开放端口服务方块图 / 快速并发探测 / IP 归属地查询 / 全站无动画</p>
-            <p>Copyright (C) 2000 by Tomoyoshi Tsuchiya<br />Allied Telesis, K.K. Systems Engineerings</p>
-            <p>汉化：偃月青龙　Windows2000b@163.com</p>
-          </ModalBody>
-          <ModalFooter className="pt-1"><Button size="sm" color="primary" className="h-8 px-5 text-[13px]" onPress={() => setModal(null)}>确定</Button></ModalFooter>
-        </ModalContent>
-      </Modal>
+            <div className="my-2 h-px bg-slate-100" />
+            <div className="space-y-1.5 text-[12.5px] leading-relaxed text-slate-600">
+              <p>v1.4.2 · TCP 端口范围扫描 + 开放端口服务方块图 / 快速并发探测 / IP 归属地查询 / 全站无动画</p>
+              <p>Copyright (C) 2000 by Tomoyoshi Tsuchiya<br />Allied Telesis, K.K. Systems Engineerings</p>
+              <p>汉化：偃月青龙　Windows2000b@163.com</p>
+            </div>
+            <div className="mt-3 flex justify-end">
+              <button className="h-8 rounded-lg bg-blue-600 px-5 text-[13px] font-semibold text-white hover:bg-blue-700" onClick={() => setModal(null)}>确定</button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

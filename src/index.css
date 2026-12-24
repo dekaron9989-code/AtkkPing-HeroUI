@@ -66,7 +66,6 @@ html, body, #root {
   background: rgba(255,255,255,0.92);
   border: 1px solid rgba(226,232,240,0.9);
   box-shadow: 0 1px 2px rgba(16,24,40,0.04), 0 10px 26px -16px rgba(15,23,42,0.22);
-  backdrop-filter: blur(14px);
   position: relative;
   overflow: hidden;
   transition: box-shadow 0.28s ease, transform 0.28s cubic-bezier(0.22,1,0.36,1), border-color 0.28s ease;
@@ -116,7 +115,6 @@ html, body, #root {
   padding: 0 10px 0 16px;
   background: rgba(255,255,255,0.78);
   border-bottom: 1px solid rgba(226,232,240,0.8);
-  backdrop-filter: blur(14px);
   cursor: grab;
 }
 .titlebar button, .titlebar [role="button"] { -webkit-app-region: no-drag; }
@@ -355,3 +353,29 @@ html, body, #root {
 .ctx-item.danger:hover { background: rgba(244, 63, 94, 0.10); color: #e11d48; }
 .ctx-item:disabled { opacity: 0.4; cursor: default; }
 .ctx-item svg { flex: none; }
+
+/* ============ 静态「关于」弹窗（v1.4.2：绕开 HeroUI Modal，彻底消除打开瞬间的闪烁） ============
+   不用 fixed inset-0 的全屏半透明遮罩铺满 viewport，
+   而是固定尺寸卡片 + 外壳内的绝对定位遮罩，避免整屏合成层重建。 */
+.about-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(15, 23, 42, 0.28);
+  will-change: auto;
+}
+.about-card {
+  width: 420px;
+  max-width: 92vw;
+  max-height: 88vh;
+  overflow: auto;
+  padding: 14px 16px 14px;
+  border: 1px solid rgba(226, 232, 240, 0.95);
+  border-radius: 16px;
+  background: #ffffff;
+  box-shadow: 0 18px 48px -20px rgba(15, 23, 42, 0.5);
+  contain: layout paint;
+}

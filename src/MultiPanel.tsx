@@ -30,7 +30,7 @@ export function MultiPanel() {
   const [text, setText] = useState(() => { try { return localStorage.getItem(STORE) || ''; } catch { return ''; } });
   const [interval, setInterval_] = useState(1000);
   const [timeout, setTimeout_] = useState(1000);
-  const [rounds, setRounds] = useState(0);            // 0 = 一直跑
+  const [rounds, setRounds] = useState(10);        // 0 = 一直跑；默认 10 轮
   const [running, setRunning] = useState(false);
   const [rows, setRows] = useState<Record<string, Row>>({});
   const [finished, setFinished] = useState<{ rounds: number; at: string } | null>(null);
@@ -191,6 +191,7 @@ export function MultiPanel() {
                     <th className="w-16 text-right">最大</th>
                     <th className="w-[92px] text-right">丢包</th>
                     <th className="w-12 text-right">发送</th>
+                    <th className="w-12 text-right">接收</th>
                     <th className="w-[84px] pr-2 text-right">走势</th>
                   </tr>
                 </thead>
@@ -209,6 +210,7 @@ export function MultiPanel() {
                       <td className="text-right font-mono text-amber-600">{r.max !== null ? `${r.max}ms` : '--'}</td>
                       <td className={`text-right font-mono ${r.loss > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>{r.loss.toFixed(1)}%</td>
                       <td className="text-right font-mono text-slate-500">{r.sent}</td>
+                      <td className={`text-right font-mono ${r.recv > 0 ? 'text-emerald-600' : 'text-slate-400'}`}>{r.recv}</td>
                       <td className="rounded-r-lg pr-2">
                         <div className="h-6 w-[80px]">
                           <Timeline points={r.series} height={24} strokeWidth={0.8} showLoss={false} opaque />
