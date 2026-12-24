@@ -19,6 +19,13 @@ export type BridgeApi = {
   relaunchAsAdmin: () => Promise<{ ok: boolean; error?: string }>;
   exportCsv: (tsFormat: string) => Promise<{ ok: boolean; path?: string; count?: number; error?: string; canceled?: boolean }>;
   exportText: (text: string, fileName: string) => Promise<{ ok: boolean; path?: string; error?: string; canceled?: boolean }>;
+  exportAny: (text: string, fileName: string, filter: string) => Promise<{ ok: boolean; path?: string; error?: string; canceled?: boolean }>;
+  probeMtu: (host: string, from: number, to: number, timeout: number) => { ok: boolean; payload?: number; mtu?: number; error?: string };
+  saveSession: (meta: any) => Promise<{ ok: boolean; path?: string; error?: string; canceled?: boolean }>;
+  loadSession: () => Promise<{ ok: boolean; records?: any[]; meta?: any; savedAt?: string; error?: string; canceled?: boolean }>;
+  miniToggle: (show: boolean) => void;
+  setMini: (host: string, lossText: string, rttText: string) => void;
+  testAlert: () => void;
 };
 
 declare global {
@@ -33,6 +40,7 @@ function createWebView2Bridge(): BridgeApi | null {
   if (!sync) return null;
   const listeners = new Set<(p: any) => void>();
   const pending = new Map<string, (r: any) => void>();
+  const pendingSession = new Map<string, (r: any) => void>();
 
   /* 事件按帧合并：网段 / 批量模式一轮会产生数百条消息，逐条回调会让每个面板
      各自 setState，一帧内重复渲染多次。攒到下一帧统一派发，交给 React 批量更新。 */
@@ -53,6 +61,10 @@ function createWebView2Bridge(): BridgeApi | null {
       const done = pending.get(data.requestId);
       if (done) { pending.delete(data.requestId); done(data); return; }
     }
+    if (data.type === 'sessionFile' && data.requestId) {
+      const done = pendingSession.get(data.requestId);
+      if (done) { pendingSession.delete(data.requestId); done(data); return; }
+    }
     queue.push(data);
     if (!scheduled) { scheduled = true; requestAnimationFrame(flush); }
   });
@@ -60,13 +72,13 @@ function createWebView2Bridge(): BridgeApi | null {
   let seq = 0;
   const callAsync = (method: string, args: any[]): Promise<any> => new Promise((resolve) => {
     const fn = (sync as any)[method];
-    if (typeof fn !== 'function') { resolve({ ok: false, error: '当前宿主版本不支持异步导出，请升级 exe' }); return; }
+    if (typeof fn !== 'function') { resolve({ ok: false, error: '当前宿主版本不支持该操作，请升级 exe' }); return; }
     const rid = 'x' + (++seq) + '-' + Date.now().toString(36);
     pending.set(rid, resolve);
     try { fn.apply(sync, args.concat([rid])); }
     catch (err: any) { pending.delete(rid); resolve({ ok: false, error: (err && err.message) || String(err) }); }
     setTimeout(() => {
-      if (pending.has(rid)) { pending.delete(rid); resolve({ ok: false, error: '导出超时，请重试' }); }
+      if (pending.has(rid)) { pending.delete(rid); resolve({ ok: false, error: '操作超时，请重试' }); }
     }, 120000);
   });
 
@@ -107,6 +119,25 @@ function createWebView2Bridge(): BridgeApi | null {
     exportText: async (text, fileName) => hasAsyncExport
       ? callAsync('ExportTextAsync', [text, fileName || 'AtkkPing-output.txt'])
       : callJson('ExportText', [text, fileName || 'AtkkPing-output.txt']),
+    exportAny: async (text, fileName, filter) => typeof (sync as any).ExportAnyAsync === 'function'
+      ? callAsync('ExportAnyAsync', [text, fileName || 'AtkkPing-output.txt', filter || ''])
+      : callJson('ExportAny', [text, fileName || 'AtkkPing-output.txt', filter || '']),
+    probeMtu: (host, from, to, timeout) => callJson('ProbeMtu', [host, from, to, timeout]),
+    saveSession: async (meta) => callAsync('SaveSession', [JSON.stringify(meta || {})]),
+    loadSession: () => new Promise((resolve) => {
+      const fn = (sync as any).LoadSession;
+      if (typeof fn !== 'function') { resolve({ ok: false, error: '当前宿主版本不支持载入会话' }); return; }
+      const rid = 's' + (++seq) + '-' + Date.now().toString(36);
+      pendingSession.set(rid, resolve);
+      try { fn.call(sync, rid); }
+      catch (err: any) { pendingSession.delete(rid); resolve({ ok: false, error: (err && err.message) || String(err) }); }
+      setTimeout(() => {
+        if (pendingSession.has(rid)) { pendingSession.delete(rid); resolve({ ok: false, error: '载入会话超时' }); }
+      }, 300000);
+    }),
+    miniToggle: (show) => { try { sync.MiniToggle(!!show); } catch { } },
+    setMini: (host, lossText, rttText) => { try { sync.SetMini(host || '', lossText || '', rttText || ''); } catch { } },
+    testAlert: () => { try { sync.TestAlert(); } catch { } },
   };
 }
 
@@ -124,11 +155,18 @@ export const atkk: BridgeApi = window.atkk || createWebView2Bridge() || ({
   exeDir: async () => '',
   openLogFolder: async () => '',
   getLocalIp: async () => '127.0.0.1',
-  getVersion: async () => '1.3.3',
+  getVersion: async () => '1.4.0',
   getInterfaces: async () => [],
   getGateway: async () => '192.168.1.1',
   isAdmin: async () => false,
   relaunchAsAdmin: async () => ({ ok: false, error: '未检测到宿主运行时' }),
   exportCsv: async () => ({ ok: false, error: '未检测到宿主运行时' }),
   exportText: async () => ({ ok: false, error: '未检测到宿主运行时' }),
+  exportAny: async () => ({ ok: false, error: '未检测到宿主运行时' }),
+  probeMtu: () => ({ ok: false, error: '未检测到宿主运行时' }),
+  saveSession: async () => ({ ok: false, error: '未检测到宿主运行时' }),
+  loadSession: async () => ({ ok: false, error: '未检测到宿主运行时' }),
+  miniToggle: () => {},
+  setMini: () => {},
+  testAlert: () => {},
 });

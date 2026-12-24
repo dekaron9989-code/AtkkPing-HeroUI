@@ -113,6 +113,10 @@ namespace AtkkPingHeroUI
         private Thread worker;
         private readonly object runLock = new object();
         private volatile bool stopRequested;
+        private readonly Dictionary<string, string> ptrCache = new Dictionary<string, string>();
+        private readonly object ptrLock = new object();
+        private readonly HashSet<string> ptrPending = new HashSet<string>();
+        private DateTime lastAlertAt = DateTime.MinValue;
 
         public PingBridge(MainForm form)
         {
@@ -190,7 +194,216 @@ namespace AtkkPingHeroUI
             catch { return fallback; }
         }
 
-        public string Version() { return "1.3.3"; }
+        public string Version() { return "1.4.0"; }
+        /* ---------------- PTR 反查（带缓存 + 400ms 超时，逐跳不卡主线） ---------------- */
+        private string PtrOf(string ip)
+        {
+            if (string.IsNullOrEmpty(ip)) return "";
+            lock (ptrLock)
+            {
+                string cached;
+                if (ptrCache.TryGetValue(ip, out cached)) return cached;
+                /* 已有人在查：本轮先返回空，解析完下一轮自然补上，避免每跳阻塞 1 秒拖慢探测。 */
+                if (ptrPending.Contains(ip)) return "";
+                ptrPending.Add(ip);
+            }
+            try
+            {
+                System.Threading.Tasks.Task.Factory.StartNew(delegate
+                {
+                    string n = "";
+                    try
+                    {
+                        var he = Dns.GetHostEntry(ip);
+                        n = he != null && he.HostName != null ? he.HostName : "";
+                    }
+                    catch { n = ""; }
+                    if (n == ip) n = "";
+                    lock (ptrLock)
+                    {
+                        ptrCache[ip] = n;
+                        ptrPending.Remove(ip);
+                        if (ptrCache.Count > 2000) ptrCache.Clear();
+                    }
+                });
+            }
+            catch
+            {
+                lock (ptrLock) ptrPending.Remove(ip);
+            }
+            return "";
+        }
+
+        private void MaybeAlert(Dictionary<string, object> alertCfg, string mode, string host, double lossPct, double avgMs, int sent)
+        {
+            if (alertCfg == null || alertCfg.Count == 0 || !GetBool(alertCfg, "enabled", false)) return;
+            if (sent < 3) return;
+            double lossLimit = GetInt(alertCfg, "lossPct", 5);
+            double rttLimit = GetInt(alertCfg, "rttMs", 200);
+            int cooldown = Math.Max(10, GetInt(alertCfg, "cooldownSec", 60));
+            bool lossHit = lossLimit > 0 && lossPct >= lossLimit;
+            bool rttHit = rttLimit > 0 && avgMs >= rttLimit;
+            if (!lossHit && !rttHit) return;
+            if ((DateTime.Now - lastAlertAt).TotalSeconds < cooldown) return;
+            lastAlertAt = DateTime.Now;
+
+            string title = "AtkkPing 告警 · " + host;
+            var parts = new List<string>();
+            if (lossHit) parts.Add("丢包 " + lossPct.ToString("F1") + "%（阈值 " + lossLimit.ToString("F0") + "%）");
+            if (rttHit) parts.Add("平均延迟 " + avgMs.ToString("F0") + "ms（阈值 " + rttLimit.ToString("F0") + "ms）");
+            string msg = string.Join("，", parts.ToArray());
+
+            Emit("alert", new Dictionary<string, object>
+            {
+                { "title", title }, { "message", msg }, { "mode", mode }, { "host", host },
+                { "loss", Math.Round(lossPct, 1) }, { "avg", Math.Round(avgMs, 1) }, { "time", Ts(DateTime.Now) }
+            });
+            if (form != null) form.NotifyAlert(title, msg);
+
+            string hook = GetStr(alertCfg, "webhook", "").Trim();
+            if (hook.Length > 8)
+            {
+                string payload = json.Serialize(new Dictionary<string, object>
+                {
+                    { "title", title }, { "message", msg }, { "mode", mode }, { "host", host },
+                    { "loss", Math.Round(lossPct, 1) }, { "avg", Math.Round(avgMs, 1) },
+                    { "time", DateTime.Now.ToString("s") }
+                });
+                System.Threading.Tasks.Task.Factory.StartNew(delegate { PostJson(hook, payload); });
+            }
+        }
+
+        private static void PostJson(string url, string payload)
+        {
+            try
+            {
+                var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+                req.Method = "POST";
+                req.ContentType = "application/json; charset=utf-8";
+                req.Timeout = 6000;
+                byte[] bytes = Encoding.UTF8.GetBytes(payload);
+                req.ContentLength = bytes.Length;
+                using (var s = req.GetRequestStream()) s.Write(bytes, 0, bytes.Length);
+                using (var resp = (System.Net.HttpWebResponse)req.GetResponse()) { }
+            }
+            catch { }
+        }
+
+        /* ---------------- 路径 MTU 探测（DF + 二分） ---------------- */
+        public string ProbeMtu(string host, int from, int to, int timeout)
+        {
+            int lo = Math.Max(0, Math.Min(1472, from));
+            int hi = Math.Max(lo, Math.Min(1472, to));
+            int best = -1;
+            string lastError = "";
+            uint status; uint rtt; int rt, rb; string addr, err;
+            while (lo <= hi)
+            {
+                int mid = (lo + hi) / 2;
+                Echo(host, Math.Max(300, timeout), 128, true, mid, out status, out rtt, out rt, out rb, out addr, out err);
+                if (status == 0u) { best = mid; lo = mid + 1; }
+                else if (status == 11009u) { hi = mid - 1; }
+                else
+                {
+                    lastError = string.IsNullOrEmpty(err) ? "探测失败" : err;
+                    return json.Serialize(new Dictionary<string, object> { { "ok", false }, { "error", lastError }, { "payload", best } });
+                }
+            }
+            return json.Serialize(new Dictionary<string, object>
+            {
+                { "ok", best >= 0 }, { "payload", best }, { "mtu", best >= 0 ? best + 28 : 0 },
+                { "error", best >= 0 ? "" : "在给定范围内未找到可用值" }
+            });
+        }
+
+        /* ---------------- 会话保存 / 载入 ---------------- */
+        public void SaveSession(string metaJson, string requestId)
+        {
+            RunExportAsync(requestId, delegate
+            {
+                string path = AskSavePath("AtkkPing 会话 (*.atkk)|*.atkk|JSON 文件 (*.json)|*.json|所有文件 (*.*)|*.*",
+                    "AtkkPing-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + ".atkk");
+                if (string.IsNullOrEmpty(path)) return null;
+                var root = new Dictionary<string, object>
+                {
+                    { "app", "AtkkPing HeroUI" }, { "version", Version() }, { "savedAt", Ts(DateTime.Now) }
+                };
+                try { root["meta"] = json.Deserialize<Dictionary<string, object>>(metaJson ?? "{}"); } catch { }
+                List<Dictionary<string, object>> snapshot;
+                lock (recordsLock) snapshot = new List<Dictionary<string, object>>(records);
+                root["records"] = snapshot.ToArray();
+                File.WriteAllText(path, json.Serialize(root), new UTF8Encoding(false));
+                return path;
+            });
+        }
+
+        public void LoadSession(string requestId)
+        {
+            var dlg = new OpenFileDialog();
+            dlg.Filter = "AtkkPing 会话 (*.atkk)|*.atkk|JSON 文件 (*.json)|*.json|所有文件 (*.*)|*.*";
+            dlg.Title = "载入会话（用于复盘）";
+            string path = null;
+            try { if (dlg.ShowDialog() == DialogResult.OK) path = dlg.FileName; } catch { }
+            string final = path;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                if (string.IsNullOrEmpty(final))
+                {
+                    Emit("sessionFile", new Dictionary<string, object> { { "requestId", requestId }, { "ok", false }, { "canceled", true } });
+                    return;
+                }
+                try
+                {
+                    var root = json.Deserialize<Dictionary<string, object>>(File.ReadAllText(final, Encoding.UTF8));
+                    object recs, meta, savedAt;
+                    root.TryGetValue("records", out recs);
+                    root.TryGetValue("meta", out meta);
+                    root.TryGetValue("savedAt", out savedAt);
+                    Emit("sessionFile", new Dictionary<string, object>
+                    {
+                        { "requestId", requestId }, { "ok", true }, { "path", final },
+                        { "records", recs == null ? new object[0] : recs },
+                        { "meta", meta }, { "savedAt", savedAt }
+                    });
+                }
+                catch (Exception ex)
+                {
+                    Emit("sessionFile", new Dictionary<string, object> { { "requestId", requestId }, { "ok", false }, { "error", ex.Message } });
+                }
+            });
+        }
+
+        /* ---------------- 通用导出（HTML 报告等） ---------------- */
+        public void ExportAnyAsync(string text, string defaultName, string filter, string requestId)
+        {
+            RunExportAsync(requestId, delegate
+            {
+                if (string.IsNullOrEmpty(text)) return null;
+                string path = AskSavePath(string.IsNullOrEmpty(filter) ? "所有文件 (*.*)|*.*" : filter,
+                    string.IsNullOrEmpty(defaultName) ? "AtkkPing-output.txt" : defaultName);
+                if (string.IsNullOrEmpty(path)) return null;
+                File.WriteAllText(path, text, new UTF8Encoding(true));
+                return path;
+            });
+        }
+
+        public string ExportAny(string text, string defaultName, string filter)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(text)) return Json(new Dictionary<string, object> { { "ok", false }, { "error", "没有可导出的内容。" } });
+                string path = AskSavePath(string.IsNullOrEmpty(filter) ? "所有文件 (*.*)|*.*" : filter,
+                    string.IsNullOrEmpty(defaultName) ? "AtkkPing-output.txt" : defaultName);
+                if (string.IsNullOrEmpty(path)) return Json(new Dictionary<string, object> { { "ok", false }, { "canceled", true } });
+                File.WriteAllText(path, text, new UTF8Encoding(true));
+                return Json(new Dictionary<string, object> { { "ok", true }, { "path", path } });
+            }
+            catch (Exception ex)
+            {
+                return Json(new Dictionary<string, object> { { "ok", false }, { "error", ex.Message } });
+            }
+        }
+
         public void Minimize() { if (form != null) form.WindowState = FormWindowState.Minimized; }
         public void Close() { if (form != null) form.BeginInvoke(new Action(delegate { form.Close(); })); }
         public bool IsMaximized() { return form != null && form.WindowState == FormWindowState.Maximized; }
@@ -206,6 +419,24 @@ namespace AtkkPingHeroUI
         public void Stop()
         {
             stopRequested = true;
+        }
+
+        public void MiniToggle(bool show)
+        {
+            if (form == null) return;
+            try { form.BeginInvoke(new Action(delegate { form.ToggleMini(show); })); } catch { }
+        }
+
+        public void SetMini(string host, string lossText, string rttText)
+        {
+            if (form == null) return;
+            try { form.BeginInvoke(new Action(delegate { form.UpdateMini(host, lossText, rttText); })); } catch { }
+        }
+
+        public void TestAlert()
+        {
+            MaybeAlert(new Dictionary<string, object> { { "enabled", true }, { "lossPct", 1 }, { "rttMs", 1 }, { "cooldownSec", 10 } },
+                "test", "告警测试", 100, 999, 10);
         }
 
         public void OpenLogFolder()
@@ -583,6 +814,7 @@ namespace AtkkPingHeroUI
                     else if (mode == "mtr") RunMtr(cfg);
                     else if (mode == "subnet") RunSubnet(cfg);
                     else if (mode == "batch") RunBatch(cfg);
+                    else if (mode == "multi") RunMulti(cfg);
                     else RunPing(cfg);
                 });
                 worker.IsBackground = true;
@@ -615,9 +847,47 @@ namespace AtkkPingHeroUI
             return json.Serialize(list);
         }
 
+        /* JavaScriptSerializer 反序列化到 object 时，数组实际是 ArrayList 而不是 object[]，
+           原来只判断 object[] 导致 targets 永远为空（前端传了目标也报"请至少填一个目标主机"）。
+           统一在这里解析，多目标校验与执行共用同一份逻辑。 */
+        private static List<string> TargetList(Dictionary<string, object> cfg)
+        {
+            var list = new List<string>();
+            object raw;
+            if (cfg.TryGetValue("targets", out raw) && raw != null && !(raw is string))
+            {
+                var seq = raw as System.Collections.IEnumerable;
+                if (seq != null)
+                    foreach (var o in seq)
+                    {
+                        string s = Convert.ToString(o);
+                        if (!string.IsNullOrWhiteSpace(s)) list.Add(s.Trim());
+                    }
+            }
+            if (list.Count == 0)
+            {
+                string hs = GetStr(cfg, "hosts", "");
+                foreach (var s in hs.Split(new char[] { ',', ';', ' ', '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries))
+                    list.Add(s.Trim());
+            }
+            return list;
+        }
+
         private static string ValidateProbe(Dictionary<string, object> c, string mode)
         {
             if (mode == "batch") return null;
+            /* 多目标模式没有单一 host，必须先于 host 必填检查处理，否则总是被判"请输入目标主机"。 */
+            if (mode == "multi")
+            {
+                int n = TargetList(c).Count;
+                if (n < 1) return "请至少填一个目标主机。";
+                if (n > 64) return "多目标模式一次最多 64 个目标。";
+                int iv = GetInt(c, "interval", 1000);
+                if (iv < 200 || iv > 60000) return "轮询间隔需在 200 ~ 60000ms 之间。";
+                int to = GetInt(c, "timeout", 1000);
+                if (to < 300 || to > 5000) return "每次超时需在 300 ~ 5000ms 之间。";
+                return null;
+            }
             if (mode == "subnet")
             {
                 string b = GetStr(c, "base", "").Trim();
@@ -645,18 +915,24 @@ namespace AtkkPingHeroUI
             IPAddress addr = null;
             try
             {
-                foreach (var a in Dns.GetHostAddresses(host))
+                var resolved = Dns.GetHostAddresses(host);
+                /* 先 IPv4 再 IPv6：有 A 记录就按 v4 走（兼容老网络），只有 AAAA 时才用 v6。 */
+                foreach (var a in resolved)
                     if (a.AddressFamily == AddressFamily.InterNetwork) { addr = a; break; }
-                if (addr == null) { kind = "resolve"; error = "域名解析失败（无 IPv4 地址）"; return null; }
+                if (addr == null)
+                    foreach (var a in resolved)
+                        if (a.AddressFamily == AddressFamily.InterNetworkV6) { addr = a; break; }
+                if (addr == null) { kind = "resolve"; error = "域名解析失败（无可用地址）"; return null; }
                 ip = addr.ToString();
             }
             catch (Exception ex) { kind = "resolve"; error = "域名解析失败: " + ex.Message; return null; }
 
-            Socket sock = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+            Socket sock = new Socket(addr.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
             try
             {
                 IPAddress src;
-                if (!string.IsNullOrWhiteSpace(sourceIp) && IPAddress.TryParse(sourceIp, out src) && src.AddressFamily == AddressFamily.InterNetwork)
+                /* 源地址绑定只在同族时生效；目标为 IPv6 而绑定了 IPv4 会直接抛异常。 */
+                if (!string.IsNullOrWhiteSpace(sourceIp) && IPAddress.TryParse(sourceIp, out src) && src.AddressFamily == addr.AddressFamily)
                     sock.Bind(new IPEndPoint(src, 0));
                 var sw = Stopwatch.StartNew();
                 var task = sock.ConnectAsync(new IPEndPoint(addr, port));
@@ -958,6 +1234,8 @@ namespace AtkkPingHeroUI
             int timeout = Math.Max(200, Math.Min(5000, GetInt(cfg, "timeout", 1000)));
             int interval = Math.Max(200, GetInt(cfg, "interval", 1000));
             int probes = Math.Max(1, Math.Min(5, GetInt(cfg, "probesPerHop", 1)));
+            bool resolveNames = GetBool(cfg, "resolveNames", true);
+            var alertCfg = GetObj(cfg, "alert");
 
             Emit("status", new Dictionary<string, object> { { "status", "running" }, { "logPath", "" } });
             IPAddress target;
@@ -978,8 +1256,11 @@ namespace AtkkPingHeroUI
             var hWorst = new int[maxHops + 2];
             var hLast = new int[maxHops + 2];
             var hAddr = new string[maxHops + 2];
-            for (int i = 0; i < hBest.Length; i++) { hBest[i] = -1; hWorst[i] = -1; hLast[i] = -1; hAddr[i] = ""; }
+            var hSumSq = new double[maxHops + 2];
+            var hName = new string[maxHops + 2];
+            for (int i = 0; i < hBest.Length; i++) { hBest[i] = -1; hWorst[i] = -1; hLast[i] = -1; hAddr[i] = ""; hName[i] = ""; }
             int prevReached = 0;
+            var prevRoute = new List<string>();
 
             try
             {
@@ -1004,6 +1285,7 @@ namespace AtkkPingHeroUI
                             int stagger = Math.Min(400, (ttl - 1) * 20);
                             if (stagger > 0) System.Threading.Thread.Sleep(stagger);
                             int sentN = 0, okN = 0, sumRtt = 0, lastRtt = -1, bestRtt = -1, worstRtt = -1;
+                            double sumSq = 0;
                             string addr = "";
                             bool reached = false;
                             uint lastStatus = 0u;
@@ -1026,7 +1308,7 @@ namespace AtkkPingHeroUI
                                        这里用自己掐的 Stopwatch 兜底，否则每一跳都会显示 0ms。 */
                                     int r = (int)rtt;
                                     if (r <= 0) r = probeMs;
-                                    okN++; sumRtt += r; lastRtt = r;
+                                    okN++; sumRtt += r; lastRtt = r; sumSq += (double)r * r;
                                     if (bestRtt < 0 || r < bestRtt) bestRtt = r;
                                     if (r > worstRtt) worstRtt = r;
                                     category = ok ? "ok" : "ttl";
@@ -1036,12 +1318,17 @@ namespace AtkkPingHeroUI
                                 /* 同一跳的多次采样拉开间隔：多数路由器对 ICMP 差错报文限速 ~1 次/秒，连打会把丢包率抬高。 */
                                 if (p < probes - 1) System.Threading.Thread.Sleep(120);
                             }
+                            string hopName = "";
+                            if (resolveNames && !string.IsNullOrEmpty(addr) && hName[ttl].Length == 0)
+                                hopName = PtrOf(addr);
                             lock (rowLock)
                             {
                                 if (sentN == 0) return;
                                 hSent[ttl] += sentN;
                                 hRecv[ttl] += okN;
                                 hSum[ttl] += sumRtt;
+                                hSumSq[ttl] += sumSq;
+                                if (hopName.Length > 0) hName[ttl] = hopName;
                                 if (bestRtt >= 0 && (hBest[ttl] < 0 || bestRtt < hBest[ttl])) hBest[ttl] = bestRtt;
                                 if (worstRtt >= 0 && worstRtt > hWorst[ttl]) hWorst[ttl] = worstRtt;
                                 if (lastRtt >= 0) hLast[ttl] = lastRtt;
@@ -1054,30 +1341,70 @@ namespace AtkkPingHeroUI
 
                     rows.Sort(delegate(Dictionary<string, object> a, Dictionary<string, object> b) { return ((int)a["hop"]).CompareTo((int)b["hop"]); });
                     int upto = reachedHop > 0 ? reachedHop : maxHops;
+
+                    /* 路由变化检测：本轮跳地址序列与上一轮不同即提示（常见于双出口/负载均衡抖动）。 */
+                    var route = new List<string>();
+                    for (int i = 1; i <= upto; i++) route.Add(hAddr[i]);
+                    /* 只比较两轮都拿到地址的跳：偶发超时的空跳不算路由变化，否则每轮都会误报。 */
+                    int cmp = 0, diff = 0;
+                    for (int i = 0; i < Math.Min(prevRoute.Count, route.Count); i++)
+                    {
+                        if (prevRoute[i].Length == 0 || route[i].Length == 0) continue;
+                        cmp++;
+                        if (!string.Equals(prevRoute[i], route[i], StringComparison.Ordinal)) diff++;
+                    }
+                    bool routeChanged = cmp >= 2 && diff > 0;
+
                     foreach (var row in rows)
                     {
                         if (stopRequested) break;
                         int ttl = (int)row["hop"];
                         if (ttl > upto) break;
                         int sentTotal = hSent[ttl], recvTotal = hRecv[ttl];
+                        double mean = recvTotal > 0 ? (double)hSum[ttl] / recvTotal : 0;
+                        double stdev = 0;
+                        if (recvTotal > 1)
+                        {
+                            double var = hSumSq[ttl] / recvTotal - mean * mean;
+                            if (var > 0) stdev = Math.Sqrt(var);
+                        }
+                        bool hopChanged = routeChanged && (ttl - 1) < prevRoute.Count && prevRoute[ttl - 1].Length > 0
+                            && hAddr[ttl].Length > 0 && prevRoute[ttl - 1] != hAddr[ttl];
                         Emit("mtr", new Dictionary<string, object>
                         {
                             { "hop", ttl },
                             { "address", hAddr[ttl] },
+                            { "name", hName[ttl] },
                             { "last", hLast[ttl] >= 0 ? (object)hLast[ttl] : null },
                             { "rtt", hLast[ttl] >= 0 ? (object)hLast[ttl] : null },
-                            { "avg", recvTotal > 0 ? (object)Math.Round((double)hSum[ttl] / recvTotal, 1) : null },
+                            { "avg", recvTotal > 0 ? (object)Math.Round(mean, 1) : null },
                             { "best", hBest[ttl] >= 0 ? (object)hBest[ttl] : null },
                             { "worst", hWorst[ttl] >= 0 ? (object)hWorst[ttl] : null },
+                            { "stdev", recvTotal > 1 ? (object)Math.Round(stdev, 1) : null },
                             { "loss", sentTotal > 0 ? Math.Round((sentTotal - recvTotal) * 100.0 / sentTotal, 1) : 0.0 },
+                            { "lost", sentTotal - recvTotal },
                             { "sent", sentTotal }, { "recv", recvTotal },
-                            { "reached", (bool)row["reached"] }
+                            { "reached", (bool)row["reached"] },
+                            { "changed", hopChanged }
                         });
                     }
+                    if (routeChanged)
+                        Emit("routeChanged", new Dictionary<string, object> { { "cycle", cycle }, { "hops", upto }, { "previous", prevRoute.ToArray() }, { "current", route.ToArray() } });
+                    prevRoute = route;
                     prevReached = reachedHop > 0 ? reachedHop : 0;
                     Emit("mtrCycleDone", new Dictionary<string, object> {
-                        { "cycle", cycle }, { "hops", upto }, { "reached", reachedHop > 0 }, { "target", targetIp }
+                        { "cycle", cycle }, { "hops", upto }, { "reached", reachedHop > 0 }, { "target", targetIp },
+                        { "routeChanged", routeChanged }
                     });
+
+                    /* 以「到达目标那一跳」的累计丢包/平均延迟触发告警（中间跳丢包常是 ICMP 限速，不代表业务丢包）。 */
+                    int alarmHop = reachedHop > 0 ? reachedHop : upto;
+                    if (alarmHop > 0 && hSent[alarmHop] > 0)
+                    {
+                        double lossPct = (hSent[alarmHop] - hRecv[alarmHop]) * 100.0 / hSent[alarmHop];
+                        double avgMs = hRecv[alarmHop] > 0 ? (double)hSum[alarmHop] / hRecv[alarmHop] : 0;
+                        MaybeAlert(alertCfg, "mtr", host, lossPct, avgMs, hSent[alarmHop]);
+                    }
 
                     int elapsed = (int)((Stopwatch.GetTimestamp() - roundStart) * 1000L / Stopwatch.Frequency);
                     int rest = interval - elapsed;
@@ -1087,6 +1414,109 @@ namespace AtkkPingHeroUI
             finally
             {
                 Emit("status", new Dictionary<string, object> { { "status", "stopped" }, { "reason", stopRequested ? "manual" : "completed" }, { "logPath", "" } });
+            }
+        }
+
+        /* ---------------- 多目标并行监控（对标 PingInfoView / MultiPing） ---------------- */
+        private void RunMulti(Dictionary<string, object> cfg)
+        {
+            var targets = new List<string>();
+            targets = TargetList(cfg);
+            /* 去重，保持输入顺序 */
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var list = new List<string>();
+            foreach (var h in targets) if (seen.Add(h)) list.Add(h);
+            targets = list;
+            if (targets.Count == 0) return;
+
+            int interval = Math.Max(200, Math.Min(60000, GetInt(cfg, "interval", 1000)));
+            int timeout = Math.Max(300, Math.Min(5000, GetInt(cfg, "timeout", 1000)));
+            bool forever = GetBool(cfg, "forever", false);
+            int rounds = forever ? int.MaxValue : GetInt(cfg, "count", 0);
+            if (rounds <= 0 && !forever) rounds = int.MaxValue;
+            var alertCfg = GetObj(cfg, "alert");
+
+            int n = targets.Count;
+            var sent = new int[n];
+            var recv = new int[n];
+            var sum = new long[n];
+            var last = new int[n];
+            var mn = new int[n];
+            var mx = new int[n];
+            var addr = new string[n];
+            var statLock = new object();
+            for (int i = 0; i < n; i++) { mn[i] = -1; mx[i] = -1; last[i] = -1; addr[i] = ""; }
+
+            Emit("status", new Dictionary<string, object> { { "status", "running" }, { "logPath", "" } });
+            Emit("multiTargets", new Dictionary<string, object> { { "targets", targets.ToArray() } });
+
+            int round = 0;
+            string stopReason = "completed";
+            try
+            {
+                while (!stopRequested && round < rounds)
+                {
+                    round++;
+                    long t0 = Stopwatch.GetTimestamp();
+                    Emit("multiRound", new Dictionary<string, object> { { "round", round }, { "total", rounds == int.MaxValue ? 0 : rounds } });
+
+                    System.Threading.Tasks.Parallel.For(0, n,
+                        new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = Math.Min(12, n) },
+                        delegate(int i)
+                        {
+                            if (stopRequested) return;
+                            uint status; uint rtt; int rt, rb; string a, e;
+                            var sw = Stopwatch.StartNew();
+                            var res = Echo(targets[i], timeout, 128, false, 32, out status, out rtt, out rt, out rb, out a, out e);
+                            int ms = (int)sw.ElapsedMilliseconds;
+                            bool ok = res != null && GetBool(res, "ok", false);
+                            lock (statLock)
+                            {
+                                sent[i]++;
+                                if (ok)
+                                {
+                                    int r = (int)rtt;
+                                    if (r <= 0) r = ms;
+                                    recv[i]++; sum[i] += r; last[i] = r;
+                                    if (mn[i] < 0 || r < mn[i]) mn[i] = r;
+                                    if (r > mx[i]) mx[i] = r;
+                                }
+                                if (!string.IsNullOrEmpty(a) && addr[i].Length == 0) addr[i] = a;
+                                double loss = sent[i] > 0 ? (sent[i] - recv[i]) * 100.0 / sent[i] : 0;
+                                double avg = recv[i] > 0 ? (double)sum[i] / recv[i] : 0;
+                                string cat = ok ? "ok" : (status == 11010u ? "timeout" : "other");
+                                Emit("multi", new Dictionary<string, object>
+                                {
+                                    { "host", targets[i] }, { "address", addr[i] }, { "round", round },
+                                    { "seq", sent[i] }, { "rtt", ok ? (object)last[i] : null }, { "ok", ok },
+                                    { "sent", sent[i] }, { "recv", recv[i] }, { "loss", Math.Round(loss, 1) },
+                                    { "avg", recv[i] > 0 ? (object)Math.Round(avg, 1) : null },
+                                    { "min", mn[i] >= 0 ? (object)mn[i] : null },
+                                    { "max", mx[i] >= 0 ? (object)mx[i] : null },
+                                    { "category", cat }, { "message", ok ? "Reply" : e }
+                                });
+                                AddRecord("multi", sent[i], targets[i], addr[i], ok ? (int?)last[i] : null, 0, 32, null, status, cat, ok ? "Reply" : e);
+                                MaybeAlert(alertCfg, "multi", targets[i], loss, avg, sent[i]);
+                            }
+                        });
+
+                    if (!stopRequested)
+                    {
+                        double waited = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
+                        double wait = interval - waited;
+                        while (wait > 0 && !stopRequested)
+                        {
+                            Thread.Sleep((int)Math.Min(40, wait));
+                            waited = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
+                            wait = interval - waited;
+                        }
+                    }
+                }
+                if (stopRequested) stopReason = "manual";
+            }
+            finally
+            {
+                Emit("status", new Dictionary<string, object> { { "status", "stopped" }, { "reason", stopReason }, { "logPath", "" } });
             }
         }
 
@@ -1355,7 +1785,7 @@ namespace AtkkPingHeroUI
         /// 单次 ICMP Echo。使用 System.Net.NetworkInformation.Ping（内部走 ICMP 服务），
         /// 非管理员权限下同样可用；不再依赖 ICMP.dll 的 Raw Socket 路径。
         /// </summary>
-        private static Dictionary<string, object> Echo(string host, int timeout, byte ttl, bool df, int size, out uint status, out uint rtt, out int replyTtl, out int replyBytes, out string address, out string error)
+        internal static Dictionary<string, object> Echo(string host, int timeout, byte ttl, bool df, int size, out uint status, out uint rtt, out int replyTtl, out int replyBytes, out string address, out string error)
         {
             status = 11050; rtt = 0; replyTtl = 0; replyBytes = 0; address = ""; error = "";
 
@@ -1508,6 +1938,7 @@ namespace AtkkPingHeroUI
             var stopOn = GetObj(cfg, "stopOn");
             var stopAfter = GetObj(cfg, "stopAfterSeconds");
             var logSettings = GetObj(cfg, "logSettings");
+            var alertCfg = GetObj(cfg, "alert");
             string logMode = GetStr(logSettings, "mode", "small");
             bool recordTooLate = GetBool(logSettings, "recordTooLate", false);
             int overPct = GetInt(logSettings, "overAveragePct", 50);
@@ -1559,7 +1990,12 @@ namespace AtkkPingHeroUI
                     { "seq", seq }, { "rtt", rtt }, { "size", size }, { "tooLate", tooLate }
                 });
             };
-            Action pushStats = delegate { Emit("stats", new Dictionary<string, object> { { "stats", ComposeStats(st, "--") } }); };
+            Action pushStats = delegate
+            {
+                Emit("stats", new Dictionary<string, object> { { "stats", ComposeStats(st, "--") } });
+                double lossPct = st.Sent > 0 ? (st.Sent - st.Received) * 100.0 / st.Sent : 0;
+                MaybeAlert(alertCfg, "icmp", host, lossPct, st.Avg, st.Sent);
+            };
             Action<string> writeLog = delegate(string line)
             {
                 if (log != null) { log.WriteLine(FormatTs(tsFormat, DateTime.Now) + " " + line); log.Flush(); }
@@ -1739,11 +2175,111 @@ namespace AtkkPingHeroUI
         }
     }
 
+    /* 迷你悬浮面板：只显示 丢包 / 平均延迟，供挂机监测时置顶查看（无动画、无重绘特效）。 */
+    public class MiniForm : Form
+    {
+        private readonly Label hostLabel;
+        private readonly Label lossValue;
+        private readonly Label rttValue;
+
+        public MiniForm()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            TopMost = true;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            Size = new Size(230, 104);
+            BackColor = Color.FromArgb(15, 23, 42);
+            var wa = Screen.PrimaryScreen.WorkingArea;
+            Location = new Point(wa.Right - Width - 24, wa.Top + 24);
+
+            var title = new Label();
+            title.Text = "ATKKPING · 迷你";
+            title.ForeColor = Color.FromArgb(148, 163, 184);
+            title.Font = new Font("Segoe UI", 8f);
+            title.Location = new Point(12, 8);
+            title.AutoSize = true;
+
+            hostLabel = new Label();
+            hostLabel.Text = "未开始";
+            hostLabel.ForeColor = Color.FromArgb(226, 232, 240);
+            hostLabel.Font = new Font("Consolas", 9f);
+            hostLabel.Location = new Point(12, 26);
+            hostLabel.Size = new Size(200, 18);
+
+            lossValue = new Label();
+            lossValue.Text = "--";
+            lossValue.ForeColor = Color.FromArgb(248, 113, 113);
+            lossValue.Font = new Font("Segoe UI Semibold", 17f);
+            lossValue.Location = new Point(10, 50);
+            lossValue.AutoSize = true;
+
+            rttValue = new Label();
+            rttValue.Text = "--";
+            rttValue.ForeColor = Color.FromArgb(96, 165, 250);
+            rttValue.Font = new Font("Segoe UI Semibold", 17f);
+            rttValue.Location = new Point(118, 50);
+            rttValue.AutoSize = true;
+
+            var hint = new Label();
+            hint.Text = "丢包";
+            hint.ForeColor = Color.FromArgb(100, 116, 139);
+            hint.Font = new Font("Segoe UI", 7.5f);
+            hint.Location = new Point(12, 86);
+            hint.AutoSize = true;
+            var hint2 = new Label();
+            hint2.Text = "平均延迟";
+            hint2.ForeColor = Color.FromArgb(100, 116, 139);
+            hint2.Font = new Font("Segoe UI", 7.5f);
+            hint2.Location = new Point(120, 86);
+            hint2.AutoSize = true;
+
+            var close = new Label();
+            close.Text = "×";
+            close.ForeColor = Color.FromArgb(148, 163, 184);
+            close.Font = new Font("Segoe UI", 11f);
+            close.Location = new Point(204, 4);
+            close.AutoSize = true;
+            close.Cursor = Cursors.Hand;
+            close.Click += delegate { Hide(); };
+
+            Controls.Add(title);
+            Controls.Add(hostLabel);
+            Controls.Add(lossValue);
+            Controls.Add(rttValue);
+            Controls.Add(hint);
+            Controls.Add(hint2);
+            Controls.Add(close);
+
+            MouseDown += DragStart;
+            title.MouseDown += DragStart;
+            hostLabel.MouseDown += DragStart;
+            lossValue.MouseDown += DragStart;
+            rttValue.MouseDown += DragStart;
+        }
+
+        private void DragStart(object sender, MouseEventArgs e)
+        {
+            if (e.Button != MouseButtons.Left) return;
+            DragNative.ReleaseCapture();
+            DragNative.SendMessage(Handle, 0xA1, (IntPtr)2, IntPtr.Zero);
+        }
+
+        public void UpdateValues(string host, string lossText, string rttText)
+        {
+            hostLabel.Text = string.IsNullOrEmpty(host) ? "未开始" : host;
+            lossValue.Text = string.IsNullOrEmpty(lossText) ? "--" : lossText;
+            rttValue.Text = string.IsNullOrEmpty(rttText) ? "--" : rttText;
+        }
+    }
+
     public class MainForm : Form
     {
         public WebView2 WebView;
         private PingBridge bridge;
         private string wwwRoot;
+        private NotifyIcon tray;
+        private MiniForm mini;
 
         public MainForm()
         {
@@ -1818,6 +2354,74 @@ namespace AtkkPingHeroUI
                 }
             };
             FormClosing += (s, e) => { try { bridge.Dispose(); } catch { } SaveBounds(); };
+        }
+
+        /* ---------------- 托盘与迷你面板 ---------------- */
+        private void EnsureTray()
+        {
+            if (tray != null) return;
+            tray = new NotifyIcon();
+            tray.Icon = Icon != null ? Icon : SystemIcons.Application;
+            tray.Text = "AtkkPing HeroUI";
+            tray.Visible = true;
+            var menu = new ContextMenuStrip();
+            menu.Items.Add("显示主窗口", null, delegate { ShowMain(); });
+            menu.Items.Add("迷你面板", null, delegate { ToggleMini(true); });
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("退出", null, delegate { try { Close(); } catch { } });
+            tray.ContextMenuStrip = menu;
+            tray.DoubleClick += delegate { ShowMain(); };
+        }
+
+        public void NotifyAlert(string title, string message)
+        {
+            try
+            {
+                EnsureTray();
+                tray.BalloonTipTitle = title;
+                tray.BalloonTipText = message;
+                tray.BalloonTipIcon = ToolTipIcon.Warning;
+                tray.ShowBalloonTip(5000);
+            }
+            catch { }
+        }
+
+        public void ShowMain()
+        {
+            try
+            {
+                Show();
+                WindowState = FormWindowState.Normal;
+                Activate();
+            }
+            catch { }
+        }
+
+        public void ToggleMini(bool show)
+        {
+            try
+            {
+                if (show)
+                {
+                    if (mini == null || mini.IsDisposed)
+                    {
+                        mini = new MiniForm();
+                        mini.FormClosed += delegate { mini = null; };
+                        mini.Show();
+                    }
+                    else { mini.Show(); mini.BringToFront(); }
+                }
+                else if (mini != null && !mini.IsDisposed)
+                {
+                    mini.Hide();
+                }
+            }
+            catch { }
+        }
+
+        public void UpdateMini(string host, string lossText, string rttText)
+        {
+            try { if (mini != null && !mini.IsDisposed) mini.UpdateValues(host, lossText, rttText); } catch { }
         }
 
         private void ApplySavedBounds()
@@ -1935,8 +2539,91 @@ namespace AtkkPingHeroUI
     internal static class Program
     {
         [STAThread]
+        /* ---------------- 命令行模式 ----------------
+           AtkkPing-HeroUI.exe --cli -h 8.8.8.8 -n 10 -i 1000 -o out.csv [-m icmp|mtr]
+           便于计划任务 / 监控脚本调用，不创建任何窗口。 */
+        internal static int RunCli(string[] args)
+        {
+            string host = null, outFile = null, mode = "icmp";
+            int count = 4, interval = 1000, timeout = 1000, maxHops = 30;
+            try
+            {
+                for (int i = 1; i < args.Length; i++)
+                {
+                    string a = args[i];
+                    if (a == "-h" || a == "--host") { host = args[++i]; }
+                    else if (a == "-n" || a == "--count") { count = Convert.ToInt32(args[++i]); }
+                    else if (a == "-i" || a == "--interval") { interval = Convert.ToInt32(args[++i]); }
+                    else if (a == "-t" || a == "--timeout") { timeout = Convert.ToInt32(args[++i]); }
+                    else if (a == "-m" || a == "--mode") { mode = args[++i]; }
+                    else if (a == "-o" || a == "--out") { outFile = args[++i]; }
+                    else if (a == "--hops") { maxHops = Convert.ToInt32(args[++i]); }
+                }
+            }
+            catch { Console.Error.WriteLine("参数解析失败"); return 64; }
+            if (string.IsNullOrWhiteSpace(host)) { Console.Error.WriteLine("缺少 -h <host>"); return 64; }
+
+            var sb = new StringBuilder();
+            sb.AppendLine("time,seq,target,address,rtt_ms,status,category,message");
+            int okCount = 0, sent = 0;
+
+            if (mode == "mtr")
+            {
+                for (int ttl = 1; ttl <= maxHops; ttl++)
+                {
+                    uint status; uint rtt; int rt, rb; string addr, err;
+                    var sw = Stopwatch.StartNew();
+                    PingBridge.Echo(host, timeout, (byte)ttl, false, 32, out status, out rtt, out rt, out rb, out addr, out err);
+                    int ms = (int)sw.ElapsedMilliseconds;
+                    sent++;
+                    bool ok = status == 0u;
+                    bool hop = ok || status == 11013u || status == 11014u;
+                    if (hop) okCount++;
+                    string line = string.Format("{0,2}  {1,-16} {2}", ttl, addr, status == 11010u ? "*  超时" : (ok ? ms + " ms  到达" : ms + " ms"));
+                    Console.WriteLine(line);
+                    sb.AppendLine(string.Join(",", new string[] {
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff"), ttl.ToString(), host, addr,
+                        hop ? ms.ToString() : "", status.ToString(),
+                        status == 0u ? "ok" : (status == 11010u ? "timeout" : (status == 11013u ? "ttl" : "other")),
+                        ok ? "Reached" : err.Replace(",", "，")
+                    }));
+                    if (ok) break;
+                }
+            }
+            else
+            {
+                for (int i = 1; i <= count; i++)
+                {
+                    uint status; uint rtt; int rt, rb; string addr, err;
+                    PingBridge.Echo(host, timeout, 128, false, 32, out status, out rtt, out rt, out rb, out addr, out err);
+                    sent++;
+                    bool ok = status == 0u;
+                    if (ok) okCount++;
+                    Console.WriteLine(string.Format("#{0} {1} {2}", i, addr, ok ? (rtt + " ms") : err));
+                    sb.AppendLine(string.Join(",", new string[] {
+                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff"), i.ToString(), host, addr,
+                        ok ? rtt.ToString() : "", status.ToString(),
+                        ok ? "ok" : (status == 11010u ? "timeout" : "other"), ok ? "Reply" : err.Replace(",", "，")
+                    }));
+                    if (i < count) Thread.Sleep(Math.Max(1, interval));
+                }
+            }
+
+            if (!string.IsNullOrEmpty(outFile))
+            {
+                try { File.WriteAllText(outFile, sb.ToString(), new UTF8Encoding(true)); Console.WriteLine("已写入 " + outFile); }
+                catch (Exception ex) { Console.Error.WriteLine("写文件失败: " + ex.Message); return 74; }
+            }
+            return (sent > 0 && okCount == 0) ? 2 : 0;
+        }
+
         private static void Main(string[] args)
         {
+            if (args.Length > 0 && (args[0] == "--cli" || args[0] == "-cli" || args[0] == "/cli"))
+            {
+                Environment.Exit(RunCli(args));
+                return;
+            }
             bool createdNew;
             using (var mutex = new Mutex(true, "Global\\AtkkPingHeroUI_SingleInstance_v1", out createdNew))
             {

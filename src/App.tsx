@@ -7,14 +7,16 @@ import {
 } from '@heroui/react';
 import {
   Activity, AlertTriangle, ArrowUpRight, ChevronDown, Copy, Database, Download, FileSpreadsheet,
-  FileText, Gauge, Info, Maximize2, Minimize2, Minus, Play, Radar, RadioTower, RotateCcw,
+  FileText, FolderOpen, Gauge, Info, Maximize2, Minimize2, Minus, Monitor, Play, Radar, RadioTower, RotateCcw, Save,
   Send, ShieldAlert, SlidersHorizontal, Sparkles, Square, Terminal, Timer, Trash2, WifiOff, X,
 } from 'lucide-react';
 import { atkk } from './bridge';
 import { TcpPanel, HttpPanel, MtrPanel, BatchPanel, SubnetPanel } from './Probes';
+import { MultiPanel } from './MultiPanel';
+import { Timeline } from './Timeline';
 import appIcon from '../assets/icon.png';
 
-type UiState = { paramsOpen: boolean; stopOpen: boolean };
+type UiState = { paramsOpen: boolean; stopOpen: boolean; alertOpen?: boolean };
 
 type Config = {
   host: string;
@@ -25,6 +27,7 @@ type Config = {
   stopOn: { enabled: boolean; count: number; mode: 'consecutive' | 'total' };
   stopAfterSeconds: { enabled: boolean; seconds: number };
   stopOnError: boolean;
+  alert: { enabled: boolean; lossPct: number; rttMs: number; cooldownSec: number; webhook: string };
   logEnabled: boolean;
   ttl: number;
   dataSize: number;
@@ -69,6 +72,7 @@ const DEFAULT_CONFIG: Config = {
   stopOn: { enabled: false, count: 1, mode: 'total' },
   stopAfterSeconds: { enabled: false, seconds: 4 },
   stopOnError: false,
+  alert: { enabled: false, lossPct: 50, rttMs: 500, cooldownSec: 60, webhook: '' },
   logEnabled: false,
   ttl: 32,
   dataSize: 32,
@@ -117,54 +121,23 @@ function ms0(v: number | null | undefined) {
 
 /* ---------------- Sparkline ---------------- */
 function Sparkline({ data, running }: { data: HistoryPoint[]; running: boolean }) {
-  const pts = data.slice(-120);
-  const w = 800, h = 64, pad = 6;
-  const max = Math.max(10, ...pts.map((p) => p.rtt || 0));
-  const coords = pts.map((p, i) => {
-    const x = pad + (pts.length === 1 ? (w - pad * 2) / 2 : (i / (pts.length - 1)) * (w - pad * 2));
-    const y = p.rtt === null ? h - pad : h - pad - (p.rtt / max) * (h - pad * 2 - 2);
-    return { x, y, ...p };
-  });
-  const path = coords.filter((c) => c.rtt !== null).map((c, i) => `${i === 0 ? 'M' : 'L'}${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
-  const area = path ? `${path} L${coords[coords.length - 1].x.toFixed(1)},${h - pad} L${coords[0].x.toFixed(1)},${h - pad} Z` : '';
-  const last = coords[coords.length - 1];
+  const pts = data.slice(-160);
+  const rtts = pts.map((p) => p.rtt).filter((v): v is number => typeof v === 'number');
+  const max = rtts.length ? Math.max(...rtts) : 0;
+  const loss = pts.filter((p) => p.rtt === null).length;
   return (
-    <div className="relative w-full overflow-hidden rounded-lg border border-slate-200/80 bg-gradient-to-b from-sky-50/70 to-white" style={{ height: h }}>
-      <svg viewBox={`0 0 ${w} ${h}`} className="h-full w-full" preserveAspectRatio="none">
-        <defs>
-          <linearGradient id="spFillL" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stopColor="#1677ff" stopOpacity="0.22" />
-            <stop offset="100%" stopColor="#1677ff" stopOpacity="0" />
-          </linearGradient>
-          <linearGradient id="spStrokeL" x1="0" y1="0" x2="1" y2="0">
-            <stop offset="0%" stopColor="#6366f1" />
-            <stop offset="55%" stopColor="#1677ff" />
-            <stop offset="100%" stopColor="#06b6d4" />
-          </linearGradient>
-        </defs>
-        {[0.33, 0.66].map((r) => (
-          <line key={r} x1="0" x2={w} y1={h * r} y2={h * r} stroke="rgba(100,116,139,0.12)" strokeDasharray="2 4" />
-        ))}
-        {area && <path d={area} fill="url(#spFillL)" />}
-        {path && (
-          <motion.path d={path} fill="none" stroke="url(#spStrokeL)" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"
-            initial={{ pathLength: 0 }} animate={{ pathLength: 1 }} transition={{ duration: 0.45 }} />
-        )}
-        {coords.filter((c) => c.rtt === null).map((c) => (
-          <circle key={`t-${c.seq}`} cx={c.x} cy={h - pad} r="2" fill="#f43f5e" opacity="0.9" />
-        ))}
-        {last && last.rtt !== null && (
-          <g>
-            <circle cx={last.x} cy={last.y} r="5" fill="#1677ff" opacity="0.16" />
-            <circle cx={last.x} cy={last.y} r="2.2" fill="#1677ff" />
-          </g>
-        )}
-      </svg>
+    <div className="relative w-full overflow-hidden rounded-lg border border-slate-200/80" style={{ height: 84 }}>
+      <Timeline points={pts.map((p) => ({ i: p.seq, rtt: p.rtt }))} height={84} maxPoints={160} />
       <span className="pointer-events-none absolute left-2 top-1 text-[10.5px] font-medium text-slate-400">
-        {running ? '实时 RTT' : 'RTT 波形'}
+        {running ? '实时 RTT 时间轴' : 'RTT 时间轴'}
       </span>
       <span className="pointer-events-none absolute right-2 top-1 font-mono text-[10.5px] text-slate-400">
-        {pts.length ? `max ${max}ms` : ''}
+        {pts.length ? `峰值 ${max}ms · 超时 ${loss}` : ''}
+      </span>
+      <span className="pointer-events-none absolute bottom-1 left-2 flex items-center gap-2 text-[9.5px] text-slate-400">
+        <span className="flex items-center gap-1"><span className="h-[2px] w-3 bg-blue-500" /> 延迟</span>
+        <span className="flex items-center gap-1"><span className="h-[2px] w-3 bg-violet-500" /> 均值</span>
+        <span className="flex items-center gap-1"><span className="h-2 w-[2px] bg-rose-500" /> 超时</span>
       </span>
     </div>
   );
@@ -297,14 +270,15 @@ export default function App() {
   const [ctx, setCtx] = useState<CtxState>(null);
   const [ctxPos, setCtxPos] = useState<{ left: number; top: number }>({ left: -9999, top: -9999 });
   const ctxRef = useRef<HTMLDivElement>(null);
-  const [mode, setMode] = useState<'icmp' | 'tcp' | 'http' | 'mtr' | 'batch' | 'subnet'>('icmp');
+  const [mode, setMode] = useState<'icmp' | 'tcp' | 'http' | 'mtr' | 'batch' | 'subnet' | 'multi'>('icmp');
+  const [miniOn, setMiniOn] = useState(false);
   const [ifaces, setIfaces] = useState<{ name: string; description: string; ip: string }[]>([]);
   const [gateway, setGateway] = useState('192.168.1.1');
   const lineId = useRef(0);
   const consoleRef = useRef<HTMLDivElement>(null);
 
   const patch = useCallback((p: Partial<Config>) => setConfig((c) => ({ ...c, ...p })), []);
-  const patchNested = useCallback(<K extends 'stopOn' | 'stopAfterSeconds' | 'logSettings' | 'ui'>(key: K, p: Partial<Config[K]>) => {
+  const patchNested = useCallback(<K extends 'stopOn' | 'stopAfterSeconds' | 'logSettings' | 'ui' | 'alert'>(key: K, p: Partial<Config[K]>) => {
     setConfig((c) => ({ ...c, [key]: { ...c[key], ...p } }));
   }, []);
 
@@ -414,6 +388,23 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [status, handleStart, handleStop]);
 
+  /* Esc 停止 / Ctrl+E 导出 TXT / F1 关于 —— 与 WinMTR、PingPlotter 的常用键位保持一致 */
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') { if (status === 'running') { e.preventDefault(); handleStop(); } return; }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'e') {
+        e.preventDefault();
+        const txt = lines.map((l) => l.line).join('\r\n');
+        if (txt) atkk.exportText(txt, `AtkkPing-${(config.host || 'result').replace(/[\\/:*?"<>|]/g, '_')}.txt`)
+          .then((r) => addToast({ title: r.ok ? '已导出 TXT' : r.canceled ? '已取消' : '导出失败', description: r.ok ? r.path : r.error, color: r.ok ? 'success' : 'danger', timeout: 2600 }));
+        return;
+      }
+      if (e.key === 'F1') { e.preventDefault(); setModal('about'); }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [status, handleStop, lines, config.host]);
+
   /* 点击任意位置关闭右键菜单 */
   useEffect(() => {
     if (!ctx) return;
@@ -423,6 +414,41 @@ export default function App() {
     window.addEventListener('keydown', onKey);
     return () => { window.removeEventListener('mousedown', close); window.removeEventListener('keydown', onKey); };
   }, [ctx]);
+
+  /* 迷你面板：把最新丢包 / 平均延迟推给桌面小窗 */
+  useEffect(() => {
+    if (!miniOn) return;
+    atkk.setMini(config.host, `丢包 ${stats.loss.toFixed(1)}%（${stats.received}/${stats.sent}）`, stats.avg !== null ? `平均 ${stats.avg.toFixed(1)} ms` : '平均 --');
+  }, [miniOn, stats.sent, stats.loss, stats.avg, config.host]);
+
+  const handleSaveSession = useCallback(() => {
+    atkk.saveSession({ mode, config, stats, savedLines: lines }).then((r) => {
+      if (r.canceled) return;
+      addToast({ title: r.ok ? '会话已保存' : '保存失败', description: r.ok ? r.path : r.error, color: r.ok ? 'success' : 'danger', timeout: 3000 });
+    });
+  }, [mode, config, stats, lines]);
+
+  const handleLoadSession = useCallback(() => {
+    atkk.loadSession().then((r) => {
+      if (r.canceled) return;
+      if (!r.ok) { addToast({ title: '载入失败', description: r.error, color: 'danger', timeout: 4000 }); return; }
+      const recs: any[] = Array.isArray((r as any).records) ? (r as any).records : [];
+      const restored = recs.map((x: any, i: number) => ({
+        id: i + 1,
+        level: (x && x.level) || (x && x.ok === false ? 'timeout' : 'reply'),
+        rtt: x && typeof x.rtt === 'number' ? x.rtt : null,
+        line: typeof x === 'string' ? x : (x && (x.line || x.text)) || `${x && x.time ? x.time + ' ' : ''}${x && (x.message || x.result) || JSON.stringify(x)}`,
+      }));
+      if (restored.length) setLines(restored);
+      const meta: any = (r as any).meta || {};
+      const cfg = meta && meta.config ? meta.config : meta;
+      if (cfg && typeof cfg === 'object' && typeof cfg.host === 'string') {
+        setConfig((c) => ({ ...c, ...cfg, ui: c.ui, alert: { ...c.alert, ...(cfg.alert || {}) } }));
+      }
+      if (meta && meta.mode && typeof meta.mode === 'string') setMode(meta.mode);
+      addToast({ title: `已载入 ${restored.length} 条记录`, description: (r as any).savedAt ? `保存于 ${(r as any).savedAt}` : undefined, color: 'success', timeout: 3000 });
+    });
+  }, []);
 
   const handleReset = () => {
     setConfig({ ...DEFAULT_CONFIG, ui: { ...DEFAULT_CONFIG.ui } });
@@ -435,6 +461,9 @@ export default function App() {
     if (filter === 'timeout') return lines.filter((l) => l.level === 'timeout');
     return lines.filter((l) => l.level === 'error' || l.level === 'latelate');
   }, [lines, filter]);
+
+  const MAX_ROWS = 500;
+  const shownLines = useMemo(() => (visibleLines.length > MAX_ROWS ? visibleLines.slice(-MAX_ROWS) : visibleLines), [visibleLines]);
 
   const exportText = useCallback(() => lines.map((l) => l.line).join('\r\n'), [lines]);
   const copyText = async (text: string, tip = '已复制') => {
@@ -578,19 +607,31 @@ export default function App() {
             {status === 'running' ? (mode === 'icmp' ? `探测中 #${stats.sent}` : `探测中 · ${mode === 'http' ? 'HTTP' : mode.toUpperCase()}`) : status === 'stopped' ? '已停止' : '就绪'}
           </div>
           <div className="mr-1.5 flex items-center rounded-xl border border-slate-200/80 bg-white/80 p-0.5">
-            {([['icmp', 'ICMP Ping'], ['tcp', 'TCP'], ['http', 'HTTP(S)'], ['mtr', 'Tracert'], ['subnet', '网段'], ['batch', '批量']] as const).map(([k, label]) => (
-              <button key={k} title={k === 'mtr' ? 'Tracert 路由追踪' : k === 'subnet' ? '网段 Ping（254 台主机方格图）' : k === 'batch' ? '批量 Ping / 主机清单' : k === 'tcp' ? 'TCP 端口连通探测' : k === 'http' ? 'HTTP / HTTPS 探测' : 'ICMP 丢包测试'}
+            {([['icmp', 'ICMP Ping'], ['mtr', 'Tracert'], ['multi', '多目标'], ['tcp', 'TCP'], ['http', 'HTTP(S)'], ['subnet', '网段'], ['batch', '批量']] as const).map(([k, label]) => (
+              <button key={k} title={k === 'multi' ? '多目标并行 Ping（最多 64 个）' : k === 'mtr' ? 'Tracert 路由追踪' : k === 'subnet' ? '网段 Ping（254 台主机方格图）' : k === 'batch' ? '批量 Ping / 主机清单' : k === 'tcp' ? 'TCP 端口连通探测' : k === 'http' ? 'HTTP / HTTPS 探测' : 'ICMP 丢包测试'}
                 onClick={() => { if (mode !== k) { atkk.stop(); setStatus('idle'); setCtx(null); setMode(k); } }}
                 className={`rounded-lg px-2.5 py-[5px] text-[11.5px] font-semibold transition ${mode === k ? 'bg-gradient-to-r from-blue-500 to-indigo-500 text-white shadow-sm' : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700'}`}>
                 {label}
               </button>
             ))}
           </div>
+          <button className="win-btn" onClick={() => { const next = !miniOn; setMiniOn(next); atkk.miniToggle(next); }} title={miniOn ? '关闭迷你面板' : '迷你面板（置顶小窗）'}>
+            <Monitor size={16} className={miniOn ? 'text-blue-500' : ''} />
+          </button>
           <Dropdown placement="bottom-end">
             <DropdownTrigger>
               <button className="win-btn" title="选项"><SlidersHorizontal size={16} /></button>
             </DropdownTrigger>
             <DropdownMenu aria-label="选项" variant="flat" classNames={{ base: 'min-w-[170px] border border-slate-200 bg-white p-1 shadow-xl' }}>
+              <DropdownItem key="saveSession" startContent={<Save size={15} className="text-emerald-500" />} onPress={handleSaveSession}>
+                <span className="text-[13px] text-slate-700">保存会话(S)...</span>
+              </DropdownItem>
+              <DropdownItem key="loadSession" startContent={<FolderOpen size={15} className="text-emerald-600" />} onPress={handleLoadSession}>
+                <span className="text-[13px] text-slate-700">载入会话(O)...</span>
+              </DropdownItem>
+              <DropdownItem key="testAlert" startContent={<AlertTriangle size={15} className="text-amber-500" />} onPress={() => atkk.testAlert()}>
+                <span className="text-[13px] text-slate-700">测试阈值通知</span>
+              </DropdownItem>
               <DropdownItem key="log" startContent={<FileText size={15} className="text-blue-500" />} onPress={() => setModal('pingLog')}>
                 <span className="text-[13px] text-slate-700">Ping 日志(L)...</span>
               </DropdownItem>
@@ -705,6 +746,22 @@ export default function App() {
                 <span className="ml-1 text-[12px] text-slate-500">数据量</span>
                 <TinyNum value={config.dataSize} onChange={(v) => patch({ dataSize: v })} min={0} max={1472} w="w-[66px]" />
                 <span className="text-[11px] text-slate-400">B</span>
+                <button className="ml-1 rounded-md border border-violet-200 bg-violet-50 px-1.5 py-[2px] text-[10.5px] font-medium text-violet-600 hover:bg-violet-100"
+                  onClick={async () => {
+                    const h = config.host.trim();
+                    if (!h) { addToast({ title: '请先填写目标主机', color: 'warning', timeout: 1800 }); return; }
+                    addToast({ title: '正在探测路径 MTU…', description: '从 1200 递增到 1472，二分查找最大不分片尺寸', color: 'default', timeout: 2600 });
+                    const r = await atkk.probeMtu(h, 1200, 1472, 1200);
+                    if (r && r.ok && typeof r.mtu === 'number') {
+                      const payload = typeof r.payload === 'number' ? r.payload : r.mtu - 28;
+                      patch({ dataSize: payload, df: true });
+                      addToast({ title: `路径 MTU ≈ ${r.mtu} 字节`, description: `已把数据量设为 ${payload} 字节并勾选 DF 不分片`, color: 'success', timeout: 5000 });
+                    } else {
+                      addToast({ title: 'MTU 探测失败', description: (r && r.error) || '目标未响应 DF 探测包', color: 'danger', timeout: 4000 });
+                    }
+                  }}>
+                  测 MTU
+                </button>
               </div>
               <div className="flex items-center gap-1.5">
                 <Button size="md" variant="flat" className="glow-btn h-8 min-w-0 flex-1 rounded-lg border border-blue-200 bg-blue-50 px-2 text-[11.5px] font-medium text-blue-600"
@@ -740,6 +797,26 @@ export default function App() {
               </div>
               <Chk checked={config.stopOnError} onChange={(v) => patch({ stopOnError: v })}>出现除超时外的错误时停止</Chk>
               <span className="flex items-center gap-1 text-[10.5px] text-slate-400"><Info size={11} /> 任一条件满足即停止</span>
+            </div>
+          </Section>
+          <Section title="阈值告警" icon={<AlertTriangle size={13} />} open={config.ui.alertOpen !== false}
+            onToggle={() => patchNested('ui', { alertOpen: !(config.ui.alertOpen !== false) })} custom={3}>
+            <div className="flex flex-col gap-2">
+              <Chk checked={config.alert.enabled} onChange={(v) => patchNested('alert', { enabled: v })}>丢包或延迟超阈值时弹桌面通知</Chk>
+              <div className="flex items-center gap-1.5 text-[12.5px] text-slate-600">
+                <span>丢包 ≥</span>
+                <TinyNum value={config.alert.lossPct} onChange={(v) => patchNested('alert', { lossPct: v })} min={1} max={100} disabled={!config.alert.enabled} w="w-[58px]" />
+                <span>% 或 平均 ≥</span>
+                <TinyNum value={config.alert.rttMs} onChange={(v) => patchNested('alert', { rttMs: v })} min={1} max={60000} disabled={!config.alert.enabled} w="w-[62px]" />
+                <span>ms</span>
+              </div>
+              <div className="flex items-center gap-1.5 text-[12.5px] text-slate-600">
+                <span className="shrink-0">Webhook</span>
+                <Input size="sm" value={config.alert.webhook} isDisabled={!config.alert.enabled}
+                  onValueChange={(v) => patchNested('alert', { webhook: v })} placeholder="可选，POST JSON 到该地址"
+                  classNames={{ inputWrapper: 'h-7 min-h-7 rounded-md border border-slate-200 bg-white shadow-none', input: 'font-mono !text-[11px]' }} />
+              </div>
+              <span className="flex items-center gap-1 text-[10.5px] text-slate-400"><Info size={11} /> 同一目标 60 秒内只提醒一次</span>
             </div>
           </Section>
         </aside>
@@ -806,7 +883,7 @@ export default function App() {
                     </button>
                   ))}
                 </div>
-                <span className="font-mono text-[10.5px] text-slate-400">{visibleLines.length} 条</span>
+                <span className="font-mono text-[10.5px] text-slate-400">{shownLines.length}{visibleLines.length > shownLines.length ? ` / 共 ${visibleLines.length}` : ''} 条</span>
               </div>
               <div className="flex items-center gap-0.5">
                 <Tooltip content="复制全部" placement="top"><Button isIconOnly size="sm" variant="light" className="h-7 w-7 min-w-7 text-slate-400 hover:text-blue-600" onPress={() => copyText(exportText(), '已复制输出')}><Copy size={14} /></Button></Tooltip>
@@ -818,13 +895,13 @@ export default function App() {
             <div ref={consoleRef} className="console-scroll min-h-0 flex-1" onContextMenu={(e) => openCtx(e)}>
               <div className="px-3 pb-3 pt-2 font-mono text-[12px] leading-[1.7]">
                 <AnimatePresence initial={false}>
-                  {visibleLines.length === 0 ? (
+                  {shownLines.length === 0 ? (
                     <motion.div key="empty" initial={{ opacity: 0 }} animate={{ opacity: 1 }}
                       className="flex h-[110px] flex-col items-center justify-center gap-1.5 text-slate-400">
                       <Radar size={20} className="opacity-50" />
                       <span className="text-[11.5px]">输入目标主机并点击「开始」启动 ICMP 丢包探测</span>
                     </motion.div>
-                  ) : visibleLines.map((l) => (
+                  ) : shownLines.map((l) => (
                     <motion.div key={l.id} initial={{ opacity: 0, x: -6 }} animate={{ opacity: 1, x: 0 }} transition={{ duration: 0.14 }}
                       onContextMenu={(e) => openCtx(e, l)}
                       className={`flex items-start gap-1.5 ${lineColor(l)}`}>
@@ -847,7 +924,7 @@ export default function App() {
           </motion.div>
         </main>
       </div>
-      ) : mode === 'tcp' ? (<TcpPanel ifaces={ifaces} />) : mode === 'http' ? (<HttpPanel ifaces={ifaces} />) : mode === 'mtr' ? (<MtrPanel />) : mode === 'subnet' ? (<SubnetPanel localIp={localIp} />) : (<BatchPanel />)}
+      ) : mode === 'tcp' ? (<TcpPanel ifaces={ifaces} />) : mode === 'http' ? (<HttpPanel ifaces={ifaces} />) : mode === 'mtr' ? (<MtrPanel />) : mode === 'subnet' ? (<SubnetPanel localIp={localIp} />) : mode === 'multi' ? (<MultiPanel />) : (<BatchPanel />)}
 
       {/* ============ Context Menu ============ */}
       <AnimatePresence>
