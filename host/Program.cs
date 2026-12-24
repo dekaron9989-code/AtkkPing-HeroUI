@@ -1276,7 +1276,8 @@ namespace AtkkPingHeroUI
                         level = to ? "timeout" : "error";
                         line = string.Format("#{0} TCP 连接失败 {1}:{2} — {3} ({4}ms)", seq, host, port, error, Math.Min(timeout, (int)sw.ElapsedMilliseconds));
                     }
-                    Emit("line", new Dictionary<string, object> { { "line", line }, { "level", level }, { "category", ok ? "ok" : kind }, { "seq", seq }, { "rtt", ok ? (object)ms : null }, { "size", null }, { "tooLate", false } });
+                    /* 带 port：前端据此把「连通的端口」画成服务方块图 */
+                    Emit("line", new Dictionary<string, object> { { "line", line }, { "level", level }, { "category", ok ? "ok" : kind }, { "seq", seq }, { "port", port }, { "rtt", ok ? (object)ms : null }, { "size", null }, { "tooLate", false } });
                     AddRecord("tcp", seq, host, ip, ok ? (int?)ms : null, 0, 0, null, 0u, ok ? "ok" : kind, ok ? "Connected" : error);
                     EmitProbeStats(sent, received, timeouts, errors, min, max, sum, startedAt, "--");
                     }

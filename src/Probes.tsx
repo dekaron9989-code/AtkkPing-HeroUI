@@ -39,11 +39,11 @@ function SourceSelect({ ifaces, value, onChange }: { ifaces: Iface[]; value: str
   );
 }
 
-function StatGrid({ stats, labels }: { stats: Stats; labels?: { sent?: string; avg?: string } }) {
+function StatGrid({ stats, labels }: { stats: Stats; labels?: { sent?: string; avg?: string; ok?: string; loss?: string; lossText?: string } }) {
   const items = [
     { k: labels?.sent || '发送', v: stats.sent, c: 'text-blue-600' },
-    { k: '成功', v: stats.received, c: 'text-emerald-600' },
-    { k: '丢失 / 失败', v: `${stats.loss.toFixed(1)}%`, c: stats.loss > 0 ? 'text-rose-600' : 'text-emerald-600' },
+    { k: labels?.ok || '成功', v: stats.received, c: 'text-emerald-600' },
+    { k: labels?.loss || '丢失 / 失败', v: labels?.lossText ?? `${stats.loss.toFixed(1)}%`, c: labels?.lossText ? 'text-slate-600' : stats.loss > 0 ? 'text-rose-600' : 'text-emerald-600' },
     { k: '最小耗时', v: stats.min !== null ? `${stats.min}ms` : '--', c: 'text-emerald-600' },
     { k: '最大耗时', v: stats.max !== null ? `${stats.max}ms` : '--', c: 'text-amber-600' },
     { k: labels?.avg || '平均耗时', v: stats.avg !== null ? `${stats.avg.toFixed(1)}ms` : '--', c: 'text-indigo-600' },
@@ -123,6 +123,31 @@ function ProbeAction({ running, onStart, onStop }: { running: boolean; onStart: 
 /* TCP / HTTP 端口：自由输入 1-65535。数字输入框清空再输会先变成 0（"0" + "6" = "06"），
    这里用文本态自己管：只收数字、最多 5 位，失焦或回车时夹到 1-65535。 */
 const COMMON_PORTS = [80, 443, 22, 3389, 3306, 8080];
+
+/* 端口 → 服务名。TCP 面板把「连通」的端口画成方块，方块里显示这里查到的服务名。 */
+const PORT_SERVICE: Record<number, string> = {
+  20: 'FTP-DATA', 21: 'FTP', 22: 'SSH', 23: 'TELNET', 25: 'SMTP', 53: 'DNS',
+  67: 'DHCP', 68: 'DHCP', 69: 'TFTP', 80: 'HTTP', 81: 'HTTP-ALT', 88: 'KERBEROS',
+  110: 'POP3', 111: 'RPCBIND', 123: 'NTP', 135: 'RPC', 137: 'NETBIOS', 138: 'NETBIOS',
+  139: 'NETBIOS', 143: 'IMAP', 161: 'SNMP', 162: 'SNMP-TRAP', 179: 'BGP', 389: 'LDAP',
+  443: 'HTTPS', 445: 'SMB', 464: 'KERBEROS', 465: 'SMTPS', 500: 'IKE', 512: 'REXEC',
+  513: 'RLOGIN', 514: 'SYSLOG', 515: 'LPD', 548: 'AFP', 554: 'RTSP', 587: 'SMTP',
+  623: 'IPMI', 631: 'IPP', 636: 'LDAPS', 873: 'RSYNC', 902: 'VMWARE', 989: 'FTPS',
+  990: 'FTPS', 993: 'IMAPS', 995: 'POP3S', 1025: 'NFS', 1080: 'SOCKS', 1099: 'RMI',
+  1194: 'OPENVPN', 1433: 'MSSQL', 1434: 'MSSQL-MON', 1521: 'ORACLE', 1701: 'L2TP',
+  1723: 'PPTP', 1883: 'MQTT', 1900: 'SSDP', 2049: 'NFS', 2082: 'CPANEL', 2083: 'CPANEL',
+  2181: 'ZOOKEEPER', 2222: 'SSH-ALT', 2375: 'DOCKER', 2376: 'DOCKER-TLS', 3000: 'GRAFANA',
+  3128: 'SQUID', 3260: 'ISCSI', 3306: 'MYSQL', 3389: 'RDP', 3690: 'SVN', 4369: 'EPMD',
+  4443: 'HTTPS-ALT', 5000: 'HTTP-ALT', 5432: 'POSTGRES', 5555: 'ADB', 5601: 'KIBANA',
+  5672: 'AMQP', 5900: 'VNC', 5985: 'WINRM', 5986: 'WINRM-TLS', 6000: 'X11',
+  6379: 'REDIS', 6443: 'KUBERNETES', 7001: 'WEBLOGIC', 8000: 'HTTP-ALT', 8006: 'PROXMOX',
+  8080: 'HTTP-ALT', 8081: 'HTTP-ALT', 8086: 'INFLUXDB', 8088: 'HTTP-ALT', 8443: 'HTTPS-ALT',
+  8888: 'HTTP-ALT', 9000: 'PORTTAINER', 9042: 'CASSANDRA', 9090: 'PROMETHEUS',
+  9092: 'KAFKA', 9200: 'ELASTICSEARCH', 9300: 'ELASTICSEARCH', 9418: 'GIT', 9443: 'HTTPS-ALT',
+  10000: 'WEBMIN', 11211: 'MEMCACHED', 15672: 'RABBITMQ', 27017: 'MONGODB', 27018: 'MONGODB',
+  50000: 'DB2', 50070: 'HADOOP',
+};
+const serviceOf = (port: number) => PORT_SERVICE[port] || '未知服务';
 function PortInput({ value, onChange, showPresets = true, placeholder = '1-65535' }: { value: number; onChange: (n: number) => void; showPresets?: boolean; placeholder?: string }) {
   const [text, setText] = useState(value ? String(value) : '');
   useEffect(() => { setText(value ? String(value) : ''); }, [value]);
@@ -162,6 +187,21 @@ export function TcpPanel({ ifaces }: { ifaces: Iface[] }) {
   const [forever, setForever] = useState(false);
   const [sourceIp, setSourceIp] = useState('');
   const { lines, setLines, stats, running, start, stop } = useProbe();
+  /* 只记「握手成功」的端口：port → 握手耗时。失败的端口不进入这张表，也就不会显示。 */
+  const [opens, setOpens] = useState<Record<number, number | null>>({});
+  const [view, setView] = useState<'ports' | 'log'>('ports');
+  useEffect(() => {
+    const off = atkk.onEvent((ev: any) => {
+      if (!ev || !ev.type) return;
+      if (ev.type === 'line' && ev.level === 'reply' && typeof ev.port === 'number') {
+        setOpens((prev) => (prev[ev.port] !== undefined ? prev : { ...prev, [ev.port]: typeof ev.rtt === 'number' ? ev.rtt : null }));
+      } else if (ev.type === 'status' && ev.status === 'running') {
+        setOpens({});
+      }
+    });
+    return () => { off(); };
+  }, []);
+  const openPorts = useMemo(() => Object.keys(opens).map(Number).sort((a, b) => a - b), [opens]);
   const span = portTo >= portFrom ? portTo - portFrom + 1 : 0;
   const go = () => {
     if (!(portFrom >= 1 && portFrom <= 65535) || !(portTo >= 1 && portTo <= 65535)) {
@@ -169,6 +209,7 @@ export function TcpPanel({ ifaces }: { ifaces: Iface[] }) {
     }
     if (portTo < portFrom) { addToast({ title: '结束端口不能小于起始端口', color: 'warning', timeout: 2200 }); return; }
     if (span > 1024) { addToast({ title: `一次最多扫 1024 个端口，当前 ${span} 个`, color: 'warning', timeout: 2600 }); return; }
+    setOpens({});
     start({ mode: 'tcp', host: host.trim(), portFrom, portTo, interval, timeout: Math.max(timeout, 100), count: forever ? 1 : count, forever, sourceIp });
   };
   return (
@@ -205,8 +246,51 @@ export function TcpPanel({ ifaces }: { ifaces: Iface[] }) {
         <div className="mt-auto"><ProbeAction running={running} onStart={go} onStop={stop} /></div>
       </aside>
       <main className="flex min-w-0 flex-1 flex-col gap-3">
-        <div className={`${cardCls} p-3`}><div className="mb-2 section-caption"><Activity size={13} /> TCP 探测统计</div><StatGrid stats={stats} labels={{ sent: 'TCP 发送', avg: '平均握手' }} /></div>
-        <Console lines={lines} clear={() => { setLines([]); }} />
+        <div className={`${cardCls} p-3`}>
+          <div className="mb-2 flex items-center justify-between">
+            <div className="section-caption"><Activity size={13} /> TCP 探测统计</div>
+            <div className="flex items-center gap-1">
+              <button onClick={() => setView('ports')} className={`rounded-md px-2 py-1 text-[11px] ${view === 'ports' ? 'bg-blue-50 font-semibold text-blue-600' : 'text-slate-500 hover:bg-blue-50 hover:text-blue-600'}`}>开放端口方块</button>
+              <button onClick={() => setView('log')} className={`rounded-md px-2 py-1 text-[11px] ${view === 'log' ? 'bg-blue-50 font-semibold text-blue-600' : 'text-slate-500 hover:bg-blue-50 hover:text-blue-600'}`}>原始日志 {lines.length}</button>
+            </div>
+          </div>
+          <StatGrid stats={stats} labels={view === 'ports'
+            ? { sent: '已探测', ok: '连通端口', loss: '未连通端口', lossText: String(Math.max(0, stats.sent - stats.received)), avg: '平均握手' }
+            : { sent: 'TCP 发送', avg: '平均握手' }} />
+        </div>
+        {view === 'log' ? <Console lines={lines} clear={() => { setLines([]); }} /> : (
+          <div className={`${cardCls} flex min-h-0 flex-1 flex-col p-4`}>
+            <div className="mb-3 flex items-center justify-between">
+              <div className="section-caption">
+                <Server size={13} /> 开放端口（仅显示握手成功的端口）
+                <span className="ml-1 rounded bg-emerald-50 px-1.5 font-mono text-[11px] font-bold text-emerald-600">{openPorts.length}</span>
+              </div>
+              <div className="font-mono text-[11px] text-slate-500">扫描 {span > 0 ? span : 0} 个端口 · 连通 {openPorts.length} 个</div>
+            </div>
+            <div className="console-scroll min-h-0 flex-1">
+              {openPorts.length === 0 ? (
+                <div className="flex h-[180px] flex-col items-center justify-center gap-2 text-slate-400">
+                  <Radar size={20} className="opacity-50" />
+                  <span className="text-[11.5px]">{running ? '正在逐个端口握手，只有连通成功的端口才会出现在这里…' : '暂无连通端口 —— 设置目标与端口范围后点「开始」'}</span>
+                </div>
+              ) : (
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(104px, 1fr))', gap: '6px' }}>
+                  {openPorts.map((port) => {
+                    const rtt = opens[port];
+                    return (
+                      <div key={port} title={`${host}:${port} · ${serviceOf(port)} · 握手 ${rtt ?? '--'}ms`}
+                        className="flex flex-col items-center justify-center rounded-lg border border-emerald-300/70 bg-emerald-50/80 px-1.5 py-1.5 leading-none">
+                        <span className="font-mono text-[14px] font-bold text-emerald-700">{port}</span>
+                        <span className="mt-1 max-w-full truncate text-[9.5px] font-semibold tracking-wide text-emerald-600/90">{serviceOf(port)}</span>
+                        <span className="mt-0.5 font-mono text-[9px] text-emerald-500/80">{rtt ?? '--'}ms</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
       </main>
     </div>
   );
