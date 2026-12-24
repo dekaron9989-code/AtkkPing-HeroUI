@@ -892,10 +892,15 @@ namespace AtkkPingHeroUI
             RunExportAsync(requestId, delegate { return ExportText(text, defaultName); });
         }
 
+        /* 当前探测模式：line / stats / status 事件都带上它，
+           前端各面板只认自己模式的输出，切标签页时不会再串到别的面板。 */
+        private string currentMode = "icmp";
+
         private void Emit(string type, object payload)
         {
             if (form == null || form.IsDisposed) return;
             var dict = new Dictionary<string, object> { { "type", type } };
+            if (type == "line" || type == "stats" || type == "status") dict["mode"] = currentMode;
             var d = payload as IDictionary<string, object>;
             if (d != null) foreach (var kv in d) dict[kv.Key] = kv.Value;
             var text = json.Serialize(dict);
@@ -993,6 +998,7 @@ namespace AtkkPingHeroUI
                     return json.Serialize(new Dictionary<string, object> { { "ok", false }, { "error", "上一次探测仍在停止，请稍候再试。" } });
                 worker = null;
                 stopRequested = false;
+                currentMode = mode;
                 lock (recordsLock) records.Clear();
                 worker = new Thread(delegate()
                 {
@@ -1237,49 +1243,90 @@ namespace AtkkPingHeroUI
             bool forever = GetBool(cfg, "forever", false);
             int maxCount = forever ? int.MaxValue : Math.Max(1, GetInt(cfg, "count", 4));
             string sourceIp = GetStr(cfg, "sourceIp", "");
+            /* 并发数：>1 时一轮内多线程同时握手（扫 1024 个端口从几分钟降到几秒）。1 = 老的单线程顺序探测。 */
+            int conc = Math.Max(1, Math.Min(256, GetInt(cfg, "concurrency", 1)));
             int sent = 0, received = 0, timeouts = 0, errors = 0, min = int.MaxValue, max = 0;
             double sum = 0;
             var startedAt = DateTime.Now;
+            object statLock = new object();
             Emit("status", new Dictionary<string, object> { { "status", "running" }, { "logPath", "" } });
             EmitProbeStats(0, 0, 0, 0, 0, 0, 0, startedAt, "--");
             try
             {
                 int seq = 0;
                 int rounds = 0;
-                while (!stopRequested && rounds < maxCount)
+                /* 单端口探测：成功/失败都发 line + 记录，并发模式下被多线程同时调用，计数用锁保护 */
+                Action<int> probePort = delegate(int port)
                 {
-                    rounds++;
-                    var roundSw = Stopwatch.StartNew();
-                    for (int port = portFrom; port <= portTo && !stopRequested; port++)
-                    {
-                    seq++;
                     var sw = Stopwatch.StartNew();
                     string ip, error, kind; int ms;
                     var sock = ConnectSocket(host, port, timeout, sourceIp, out ip, out ms, out error, out kind);
-                    sent++;
                     bool ok = sock != null;
+                    int seqNo = Interlocked.Increment(ref seq);
+                    int minSnap, maxSnap, sentSnap, recvSnap, toSnap, errSnap;
+                    double sumSnap;
                     string level, line;
+                    lock (statLock)
+                    {
+                        sent++;
+                        if (ok)
+                        {
+                            received++;
+                            if (ms < min) min = ms;
+                            if (ms > max) max = ms;
+                            sum += ms;
+                        }
+                        else if (kind == "timeout") timeouts++; else errors++;
+                        minSnap = min; maxSnap = max; sentSnap = sent; recvSnap = received; toSnap = timeouts; errSnap = errors; sumSnap = sum;
+                    }
                     if (ok)
                     {
                         try { sock.Close(); } catch { }
-                        received++;
-                        if (ms < min) min = ms;
-                        if (ms > max) max = ms;
-                        sum += ms;
                         level = "reply";
-                        line = string.Format("#{0} TCP 连接成功 {1}:{2} ({3}) 握手耗时 {4}ms{5}", seq, host, port, ip, ms, string.IsNullOrEmpty(sourceIp) ? "" : "  源IP " + sourceIp);
+                        line = string.Format("#{0} TCP 连接成功 {1}:{2} ({3}) 握手耗时 {4}ms{5}", seqNo, host, port, ip, ms, string.IsNullOrEmpty(sourceIp) ? "" : "  源IP " + sourceIp);
                     }
                     else
                     {
                         bool to = kind == "timeout";
-                        if (to) timeouts++; else errors++;
                         level = to ? "timeout" : "error";
-                        line = string.Format("#{0} TCP 连接失败 {1}:{2} — {3} ({4}ms)", seq, host, port, error, Math.Min(timeout, (int)sw.ElapsedMilliseconds));
+                        line = string.Format("#{0} TCP 连接失败 {1}:{2} — {3} ({4}ms)", seqNo, host, port, error, Math.Min(timeout, (int)sw.ElapsedMilliseconds));
                     }
                     /* 带 port：前端据此把「连通的端口」画成服务方块图 */
-                    Emit("line", new Dictionary<string, object> { { "line", line }, { "level", level }, { "category", ok ? "ok" : kind }, { "seq", seq }, { "port", port }, { "rtt", ok ? (object)ms : null }, { "size", null }, { "tooLate", false } });
-                    AddRecord("tcp", seq, host, ip, ok ? (int?)ms : null, 0, 0, null, 0u, ok ? "ok" : kind, ok ? "Connected" : error);
-                    EmitProbeStats(sent, received, timeouts, errors, min, max, sum, startedAt, "--");
+                    Emit("line", new Dictionary<string, object> { { "line", line }, { "level", level }, { "category", ok ? "ok" : kind }, { "seq", seqNo }, { "port", port }, { "rtt", ok ? (object)ms : null }, { "size", null }, { "tooLate", false } });
+                    AddRecord("tcp", seqNo, host, ip, ok ? (int?)ms : null, 0, 0, null, 0u, ok ? "ok" : kind, ok ? "Connected" : error);
+                    EmitProbeStats(sentSnap, recvSnap, toSnap, errSnap, minSnap, maxSnap, sumSnap, startedAt, "--");
+                };
+                while (!stopRequested && rounds < maxCount)
+                {
+                    rounds++;
+                    var roundSw = Stopwatch.StartNew();
+                    int total = portTo - portFrom + 1;
+                    if (conc <= 1 || total <= 1)
+                    {
+                        for (int port = portFrom; port <= portTo && !stopRequested; port++) probePort(port);
+                    }
+                    else
+                    {
+                        /* 并发扫描：N 个后台线程从同一游标取端口，谁先完成谁先取下一个 */
+                        int cursor = -1;
+                        int workers = Math.Min(conc, total);
+                        var threads = new List<Thread>();
+                        for (int w = 0; w < workers; w++)
+                        {
+                            var t = new Thread(delegate()
+                            {
+                                while (!stopRequested)
+                                {
+                                    int i = Interlocked.Increment(ref cursor);
+                                    if (i >= total) break;
+                                    probePort(portFrom + i);
+                                }
+                            });
+                            t.IsBackground = true;
+                            t.Start();
+                            threads.Add(t);
+                        }
+                        for (int w = 0; w < threads.Count; w++) threads[w].Join();
                     }
                     /* 一轮扫完整个端口范围后再等间隔，避免范围大时间隔被逐端口摊薄 */
                     if (!stopRequested)

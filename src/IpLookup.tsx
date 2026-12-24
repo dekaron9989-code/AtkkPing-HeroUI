@@ -69,8 +69,8 @@ export function IpLookupModal({
   };
 
   return (
-    <Modal isOpen={open} onOpenChange={(o) => !o && onClose()} size="sm" placement="center" backdrop="blur"
-      classNames={{ base: 'max-w-[460px]', backdrop: 'bg-slate-900/25 backdrop-blur-[2px]' }}>
+    <Modal isOpen={open} onOpenChange={(o) => !o && onClose()} placement="center" backdrop="opaque"
+      classNames={{ base: 'w-[460px] max-w-[92vw]', backdrop: 'bg-slate-900/30' }}>
       <ModalContent className="rounded-2xl border border-slate-200 bg-white shadow-2xl">
         <ModalHeader className="flex items-center gap-2 pb-1.5 text-[15px] font-bold text-slate-900">
           <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-sky-50"><Globe2 size={15} className="text-sky-600" /></span>

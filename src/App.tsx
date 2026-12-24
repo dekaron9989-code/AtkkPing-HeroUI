@@ -307,6 +307,8 @@ export default function App() {
       } catch {}
     })();
     cleanup = atkk.onEvent((ev) => {
+      /* 输出与统计只认 ICMP 模式；status 是全局状态（标题栏、开始/停止按钮）必须照收 */
+      if ((ev.type === 'line' || ev.type === 'stats') && ev.mode && ev.mode !== 'icmp') return;
       if (ev.type === 'line') {
         const id = ++lineId.current;
         setLines((prev) => [...prev.slice(-1900), {
@@ -746,7 +748,7 @@ export default function App() {
                 <Chk checked={config.forever} onChange={(v) => patch({ forever: v })}>永远 Ping</Chk>
                 <Chk checked={config.logEnabled} onChange={(v) => patch({ logEnabled: v })}>Ping 日志</Chk>
                 <span title="Don't Fragment：禁止路由器把数据包分片。数据包大于路径 MTU 时会被直接丢弃并返回「数据包过大」，配合增大数据量可探测路径 MTU。">
-                  <Chk checked={config.df} onChange={(v) => patch({ df: v })}>DF 不分片</Chk>
+                  <Chk checked={config.df} onChange={(v) => patch({ df: v })}>不分割数据包</Chk>
                 </span>
               </div>
               <div className="flex items-center gap-2">
@@ -764,9 +766,9 @@ export default function App() {
                     if (r && r.ok && typeof r.mtu === 'number') {
                       const payload = typeof r.payload === 'number' ? r.payload : r.mtu - 28;
                       patch({ dataSize: payload, df: true });
-                      addToast({ title: `路径 MTU ≈ ${r.mtu} 字节`, description: `已把数据量设为 ${payload} 字节并勾选 DF 不分片`, color: 'success', timeout: 5000 });
+                      addToast({ title: `路径 MTU ≈ ${r.mtu} 字节`, description: `已把数据量设为 ${payload} 字节并勾选「不分割数据包」`, color: 'success', timeout: 5000 });
                     } else {
-                      addToast({ title: 'MTU 探测失败', description: (r && r.error) || '目标未响应 DF 探测包', color: 'danger', timeout: 4000 });
+                      addToast({ title: 'MTU 探测失败', description: (r && r.error) || '目标未响应不分片探测包', color: 'danger', timeout: 4000 });
                     }
                   }}>
                   测 MTU
@@ -968,8 +970,8 @@ export default function App() {
       </AnimatePresence>
 
       {/* ============ Data Size Modal ============ */}
-      <Modal isOpen={modal === 'dataSize'} onOpenChange={(o) => !o && setModal(null)} size="sm" placement="center" backdrop="blur"
-        classNames={{ base: 'max-w-[420px]', backdrop: 'bg-slate-900/25 backdrop-blur-[2px]' }}>
+      <Modal isOpen={modal === 'dataSize'} onOpenChange={(o) => !o && setModal(null)} placement="center" backdrop="opaque"
+        classNames={{ base: 'w-[420px] max-w-[92vw]', backdrop: 'bg-slate-900/30' }}>
         <ModalContent className="rounded-2xl border border-slate-200 bg-white shadow-2xl">
           <ModalHeader className="flex items-center gap-2 pb-1.5 text-[15px] font-bold text-slate-900">
             <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-50"><Database size={15} className="text-indigo-600" /></span>
@@ -1024,8 +1026,8 @@ export default function App() {
         onUseAsTarget={(v) => { patch({ host: v }); addToast({ title: '已设为目标主机', description: v, color: 'success', timeout: 1600 }); }} />
 
       {/* ============ Ping Log Modal ============ */}
-      <Modal isOpen={modal === 'pingLog'} onOpenChange={(o) => !o && setModal(null)} size="sm" placement="center" backdrop="blur"
-        classNames={{ base: 'max-w-[440px]', backdrop: 'bg-slate-900/25 backdrop-blur-[2px]' }}>
+      <Modal isOpen={modal === 'pingLog'} onOpenChange={(o) => !o && setModal(null)} placement="center" backdrop="opaque"
+        classNames={{ base: 'w-[440px] max-w-[92vw]', backdrop: 'bg-slate-900/30' }}>
         <ModalContent className="rounded-2xl border border-slate-200 bg-white shadow-2xl">
           <ModalHeader className="flex items-center gap-2 pb-1.5 text-[15px] font-bold text-slate-900">
             <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-50"><FileText size={15} className="text-emerald-600" /></span>
@@ -1077,8 +1079,8 @@ export default function App() {
       </Modal>
 
       {/* ============ Notice ============ */}
-      <Modal isOpen={modal === 'notice'} onOpenChange={(o) => !o && setModal(null)} size="sm" placement="center" backdrop="blur"
-        classNames={{ base: 'max-w-[440px]', backdrop: 'bg-slate-900/25 backdrop-blur-[2px]' }}>
+      <Modal isOpen={modal === 'notice'} onOpenChange={(o) => !o && setModal(null)} placement="center" backdrop="opaque"
+        classNames={{ base: 'w-[440px] max-w-[92vw]', backdrop: 'bg-slate-900/30' }}>
         <ModalContent className="rounded-2xl border border-slate-200 bg-white shadow-2xl">
           <ModalHeader className="flex items-center gap-2 pb-1.5 text-[15px] font-bold text-slate-900"><Info size={16} className="text-amber-500" /> 注意消息</ModalHeader>
           <ModalBody className="gap-2 py-1.5 text-[13px] leading-relaxed text-slate-600">
@@ -1092,8 +1094,8 @@ export default function App() {
       </Modal>
 
       {/* ============ Permission ============ */}
-      <Modal isOpen={modal === 'permission'} onOpenChange={(o) => !o && setModal(null)} size="sm" placement="center" backdrop="blur"
-        classNames={{ base: 'max-w-[430px]', backdrop: 'bg-slate-900/25 backdrop-blur-[2px]' }}>
+      <Modal isOpen={modal === 'permission'} onOpenChange={(o) => !o && setModal(null)} placement="center" backdrop="opaque"
+        classNames={{ base: 'w-[430px] max-w-[92vw]', backdrop: 'bg-slate-900/30' }}>
         <ModalContent className="rounded-2xl border border-slate-200 bg-white shadow-2xl">
           <ModalHeader className="flex items-center gap-2 pb-1.5 text-[15px] font-bold text-slate-900">
             <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-rose-50"><ShieldAlert size={15} className="text-rose-600" /></span>
@@ -1115,8 +1117,8 @@ export default function App() {
       </Modal>
 
       {/* ============ About ============ */}
-      <Modal isOpen={modal === 'about'} onOpenChange={(o) => !o && setModal(null)} size="sm" placement="center" backdrop="blur"
-        classNames={{ base: 'max-w-[420px]', backdrop: 'bg-slate-900/25 backdrop-blur-[2px]' }}>
+      <Modal isOpen={modal === 'about'} onOpenChange={(o) => !o && setModal(null)} placement="center" backdrop="opaque"
+        classNames={{ base: 'w-[420px] max-w-[92vw]', backdrop: 'bg-slate-900/30' }}>
         <ModalContent className="rounded-2xl border border-slate-200 bg-white shadow-2xl">
           <ModalHeader className="flex items-center gap-2 pb-1.5 text-[15px] font-bold text-slate-900"><Sparkles size={16} className="text-blue-500" /> 关于 ATKKPING</ModalHeader>
           <ModalBody className="gap-2 py-1.5 text-[13px] leading-relaxed text-slate-600">
@@ -1128,7 +1130,7 @@ export default function App() {
               </div>
             </div>
             <Divider className="bg-slate-100" />
-            <p>v1.3.3 · 路由追踪改原生 ICMP 逐跳 / 每跳平均·最好·最差与累计丢包 / 全站关闭动画</p>
+            <p>v1.4.2 · TCP 端口范围扫描 + 开放端口服务方块图 / 快速并发探测 / IP 归属地查询 / 全站无动画</p>
             <p>Copyright (C) 2000 by Tomoyoshi Tsuchiya<br />Allied Telesis, K.K. Systems Engineerings</p>
             <p>汉化：偃月青龙　Windows2000b@163.com</p>
           </ModalBody>

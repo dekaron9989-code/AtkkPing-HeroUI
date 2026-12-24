@@ -87,19 +87,26 @@ function Console({ lines, clear }: { lines: Line[]; clear: () => void }) {
   );
 }
 
-function useProbe() {
+function useProbe(mode?: string) {
   const [lines, setLines] = useState<Line[]>([]);
   const [stats, setStats] = useState<Stats>(EMPTY);
   const [running, setRunning] = useState(false);
   const idRef = useRef(0);
   useEffect(() => {
+    /* 只接收本面板模式的输出：http / https 视为同一族 */
+    const mine = (m?: string) => {
+      if (!mode || !m) return true;
+      if (mode === 'http') return m === 'http' || m === 'https';
+      return m === mode;
+    };
     const off = atkk.onEvent((ev) => {
+      if (!mine(ev.mode)) return;
       if (ev.type === 'line') setLines((p) => [...p.slice(-600), { id: ++idRef.current, line: ev.line, level: ev.level, rtt: ev.rtt }]);
       else if (ev.type === 'stats') setStats(ev.stats || EMPTY);
       else if (ev.type === 'status') setRunning(ev.status === 'running');
     });
     return () => { off(); };
-  }, []);
+  }, [mode]);
   const start = async (cfg: any) => {
     setLines([]); setStats(EMPTY);
     try { const r = await atkk.start(cfg); if (r && !r.ok) addToast({ title: '无法开始', description: r.error, color: 'danger', timeout: 4000 }); }
@@ -184,16 +191,18 @@ export function TcpPanel({ ifaces }: { ifaces: Iface[] }) {
   const [interval, setInterval_] = useState(1000);
   const [timeout, setTimeout_] = useState(1000);
   const [count, setCount] = useState(1);
+  const [fast, setFast] = useState(true);
+  const [conc, setConc] = useState(128);
   const [forever, setForever] = useState(false);
   const [sourceIp, setSourceIp] = useState('');
-  const { lines, setLines, stats, running, start, stop } = useProbe();
+  const { lines, setLines, stats, running, start, stop } = useProbe('tcp');
   /* 只记「握手成功」的端口：port → 握手耗时。失败的端口不进入这张表，也就不会显示。 */
   const [opens, setOpens] = useState<Record<number, number | null>>({});
   const [view, setView] = useState<'ports' | 'log'>('ports');
   useEffect(() => {
     const off = atkk.onEvent((ev: any) => {
       if (!ev || !ev.type) return;
-      if (ev.type === 'line' && ev.level === 'reply' && typeof ev.port === 'number') {
+      if (ev.type === 'line' && ev.mode === 'tcp' && ev.level === 'reply' && typeof ev.port === 'number') {
         setOpens((prev) => (prev[ev.port] !== undefined ? prev : { ...prev, [ev.port]: typeof ev.rtt === 'number' ? ev.rtt : null }));
       } else if (ev.type === 'status' && ev.status === 'running') {
         setOpens({});
@@ -210,7 +219,7 @@ export function TcpPanel({ ifaces }: { ifaces: Iface[] }) {
     if (portTo < portFrom) { addToast({ title: '结束端口不能小于起始端口', color: 'warning', timeout: 2200 }); return; }
     if (span > 1024) { addToast({ title: `一次最多扫 1024 个端口，当前 ${span} 个`, color: 'warning', timeout: 2600 }); return; }
     setOpens({});
-    start({ mode: 'tcp', host: host.trim(), portFrom, portTo, interval, timeout: Math.max(timeout, 100), count: forever ? 1 : count, forever, sourceIp });
+    start({ mode: 'tcp', host: host.trim(), portFrom, portTo, interval, timeout: Math.max(timeout, 100), count: forever ? 1 : count, forever, sourceIp, concurrency: fast ? conc : 1 });
   };
   return (
     <div className="flex h-[calc(100vh-48px)] min-h-0 gap-3 p-3">
@@ -239,6 +248,16 @@ export function TcpPanel({ ifaces }: { ifaces: Iface[] }) {
           <div><Label>探测间隔（每轮）</Label><Num value={interval} onChange={setInterval_} min={50} max={60000} w="w-full" suffix="ms" /></div>
           <div><Label>连接超时</Label><Num value={timeout} onChange={setTimeout_} min={100} max={60000} w="w-full" suffix="ms" /></div>
           <div><Label>探测次数{forever ? '（永远）' : ''}</Label><Num value={count} onChange={setCount} min={1} max={999999} w="w-full" /></div>
+          <div className="col-span-2 flex items-center gap-2">
+            <label className="flex items-center gap-2 text-[12.5px] text-slate-600">
+              <input type="checkbox" checked={fast} onChange={(e) => setFast(e.target.checked)} className="h-4 w-4 accent-blue-600" /> 快速探测
+            </label>
+            <div className="flex items-center gap-1.5">
+              <Num value={conc} onChange={setConc} min={2} max={256} w="w-[72px]" />
+              <span className="text-[11px] text-slate-400">并发</span>
+            </div>
+            <span className="text-[10.5px] text-slate-400">{fast ? '耗时 ≈ 端口数 ÷ 并发 × 超时' : '逐个端口顺序握手，慢但报文最干净'}</span>
+          </div>
         </div>
         <label className="flex items-center gap-2 text-[12.5px] text-slate-600"><input type="checkbox" checked={forever} onChange={(e) => setForever(e.target.checked)} className="h-4 w-4 accent-blue-600" /> 永远探测直到手动停止</label>
         <div><Label>源网卡 / 源 IP（多网卡出口选择）</Label><SourceSelect ifaces={ifaces} value={sourceIp} onChange={setSourceIp} /></div>
