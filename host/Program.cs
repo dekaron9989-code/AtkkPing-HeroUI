@@ -195,7 +195,7 @@ namespace AtkkPingHeroUI
             catch { return fallback; }
         }
 
-        public string Version() { return "1.4.1"; }
+        public string Version() { return "1.4.2"; }
         /* ---------------- PTR 反查（带缓存 + 400ms 超时，逐跳不卡主线） ---------------- */
         private string PtrOf(string ip)
         {
@@ -1084,7 +1084,15 @@ namespace AtkkPingHeroUI
             if (string.IsNullOrWhiteSpace(GetStr(c, "host", ""))) return "请输入目标主机 IP 地址或主机名。";
             int interval = GetInt(c, "interval", 1000);
             if (interval < 50 || interval > 60000) return "探测间隔需在 50 ~ 60000 毫秒之间。";
-            if (mode == "tcp" || mode == "http" || mode == "https")
+            if (mode == "tcp")
+            {
+                int pf = GetInt(c, "portFrom", GetInt(c, "port", 80));
+                int pt = GetInt(c, "portTo", pf);
+                if (pf < 1 || pf > 65535 || pt < 1 || pt > 65535) return "端口需在 1 ~ 65535 之间。";
+                if (pt < pf) return "结束端口不能小于起始端口。";
+                if (pt - pf + 1 > 1024) return "一次最多扫描 1024 个端口，请缩小范围。";
+            }
+            if (mode == "http" || mode == "https")
             {
                 int port = GetInt(c, "port", mode == "https" ? 443 : 80);
                 if (port < 1 || port > 65535) return "端口需在 1 ~ 65535 之间。";
@@ -1220,7 +1228,9 @@ namespace AtkkPingHeroUI
         private void RunTcp(Dictionary<string, object> cfg)
         {
             string host = GetStr(cfg, "host", "").Trim();
-            int port = GetInt(cfg, "port", 80);
+            /* 端口范围：portFrom ~ portTo（兼容老的单 port 入参）。每轮依次探测范围内每个端口。 */
+            int portFrom = Math.Max(1, Math.Min(65535, GetInt(cfg, "portFrom", GetInt(cfg, "port", 80))));
+            int portTo = Math.Max(portFrom, Math.Min(65535, GetInt(cfg, "portTo", portFrom)));
             int interval = GetInt(cfg, "interval", 1000);
             int timeout = Math.Max(700, Math.Min(5000, GetInt(cfg, "timeout", 1000)));
             if (timeout < 100) timeout = 100;
@@ -1235,8 +1245,13 @@ namespace AtkkPingHeroUI
             try
             {
                 int seq = 0;
-                while (!stopRequested && seq < maxCount)
+                int rounds = 0;
+                while (!stopRequested && rounds < maxCount)
                 {
+                    rounds++;
+                    var roundSw = Stopwatch.StartNew();
+                    for (int port = portFrom; port <= portTo && !stopRequested; port++)
+                    {
                     seq++;
                     var sw = Stopwatch.StartNew();
                     string ip, error, kind; int ms;
@@ -1264,9 +1279,11 @@ namespace AtkkPingHeroUI
                     Emit("line", new Dictionary<string, object> { { "line", line }, { "level", level }, { "category", ok ? "ok" : kind }, { "seq", seq }, { "rtt", ok ? (object)ms : null }, { "size", null }, { "tooLate", false } });
                     AddRecord("tcp", seq, host, ip, ok ? (int?)ms : null, 0, 0, null, 0u, ok ? "ok" : kind, ok ? "Connected" : error);
                     EmitProbeStats(sent, received, timeouts, errors, min, max, sum, startedAt, "--");
+                    }
+                    /* 一轮扫完整个端口范围后再等间隔，避免范围大时间隔被逐端口摊薄 */
                     if (!stopRequested)
                     {
-                        int rest = interval - (int)sw.ElapsedMilliseconds;
+                        int rest = interval - (int)roundSw.ElapsedMilliseconds;
                         for (int w = 0; w < rest && !stopRequested; w += 25) Thread.Sleep(Math.Min(25, rest - w));
                     }
                 }

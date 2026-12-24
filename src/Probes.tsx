@@ -123,7 +123,7 @@ function ProbeAction({ running, onStart, onStop }: { running: boolean; onStart: 
 /* TCP / HTTP 端口：自由输入 1-65535。数字输入框清空再输会先变成 0（"0" + "6" = "06"），
    这里用文本态自己管：只收数字、最多 5 位，失焦或回车时夹到 1-65535。 */
 const COMMON_PORTS = [80, 443, 22, 3389, 3306, 8080];
-function PortInput({ value, onChange }: { value: number; onChange: (n: number) => void }) {
+function PortInput({ value, onChange, showPresets = true, placeholder = '1-65535' }: { value: number; onChange: (n: number) => void; showPresets?: boolean; placeholder?: string }) {
   const [text, setText] = useState(value ? String(value) : '');
   useEffect(() => { setText(value ? String(value) : ''); }, [value]);
   const commit = () => {
@@ -135,41 +135,67 @@ function PortInput({ value, onChange }: { value: number; onChange: (n: number) =
   };
   return (
     <div className="flex flex-col gap-1">
-      <Input size="sm" value={text} inputMode="numeric" placeholder="1-65535"
+      <Input size="sm" value={text} inputMode="numeric" placeholder={placeholder}
         onValueChange={(v) => { const d = v.replace(/\D/g, '').slice(0, 5); setText(d); if (d) onChange(Math.min(65535, Number(d))); }}
         onBlur={commit}
         onKeyDown={(e) => { if (e.key === 'Enter') commit(); }}
         classNames={{ ...inputCls, inputWrapper: `${inputCls.inputWrapper} w-full !px-2`, input: `${inputCls.input} text-center` }} />
-      <div className="flex flex-wrap gap-1">
+      {showPresets && <div className="flex flex-wrap gap-1">
         {COMMON_PORTS.map((pt) => (
           <button key={pt} onClick={() => { setText(String(pt)); onChange(pt); }}
             className={`rounded border px-1 py-[1px] font-mono text-[10px] ${value === pt ? 'border-blue-300 bg-blue-50 text-blue-600' : 'border-slate-200 bg-white text-slate-500 hover:border-blue-300 hover:text-blue-600'}`}>
             {pt}
           </button>
         ))}
-      </div>
+      </div>}
     </div>
   );
 }
 
 export function TcpPanel({ ifaces }: { ifaces: Iface[] }) {
   const [host, setHost] = useState('127.0.0.1');
-  const [port, setPort] = useState(80);
+  const [portFrom, setPortFrom] = useState(80);
+  const [portTo, setPortTo] = useState(80);
   const [interval, setInterval_] = useState(1000);
   const [timeout, setTimeout_] = useState(1000);
-  const [count, setCount] = useState(4);
+  const [count, setCount] = useState(1);
   const [forever, setForever] = useState(false);
   const [sourceIp, setSourceIp] = useState('');
   const { lines, setLines, stats, running, start, stop } = useProbe();
-  const go = () => { if (!(port >= 1 && port <= 65535)) { addToast({ title: '端口需在 1 ~ 65535 之间', color: 'warning', timeout: 2200 }); return; } start({ mode: 'tcp', host: host.trim(), port, interval, timeout: Math.max(timeout, 100), count: forever ? 1 : count, forever, sourceIp }); };
+  const span = portTo >= portFrom ? portTo - portFrom + 1 : 0;
+  const go = () => {
+    if (!(portFrom >= 1 && portFrom <= 65535) || !(portTo >= 1 && portTo <= 65535)) {
+      addToast({ title: '端口需在 1 ~ 65535 之间', color: 'warning', timeout: 2200 }); return;
+    }
+    if (portTo < portFrom) { addToast({ title: '结束端口不能小于起始端口', color: 'warning', timeout: 2200 }); return; }
+    if (span > 1024) { addToast({ title: `一次最多扫 1024 个端口，当前 ${span} 个`, color: 'warning', timeout: 2600 }); return; }
+    start({ mode: 'tcp', host: host.trim(), portFrom, portTo, interval, timeout: Math.max(timeout, 100), count: forever ? 1 : count, forever, sourceIp });
+  };
   return (
     <div className="flex h-[calc(100vh-48px)] min-h-0 gap-3 p-3">
       <aside className={`${cardCls} flex w-[330px] shrink-0 flex-col gap-3 p-4`}>
         <div className="section-caption"><Server size={14} /> TCP 端口连通探测</div>
         <div><Label>目标主机</Label><Input size="sm" value={host} onValueChange={setHost} placeholder="IP 或域名，如 example.com" startContent={<Globe size={15} className="text-blue-500" />} classNames={{ inputWrapper: `${inputCls.inputWrapper} h-9 min-h-9 !px-3`, input: 'font-mono !text-[13px] !text-slate-800' }} /></div>
         <div className="grid grid-cols-2 gap-3">
-          <div><Label>TCP 端口（1-65535）</Label><PortInput value={port} onChange={setPort} /></div>
-          <div><Label>探测间隔</Label><Num value={interval} onChange={setInterval_} min={50} max={60000} w="w-full" suffix="ms" /></div>
+          <div className="col-span-2">
+            <Label>TCP 端口范围（1-65535）</Label>
+            <div className="flex items-center gap-1.5">
+              <PortInput value={portFrom} onChange={setPortFrom} showPresets={false} placeholder="1" />
+              <span className="text-[12px] text-slate-500">到</span>
+              <PortInput value={portTo} onChange={setPortTo} showPresets={false} placeholder="10" />
+              <span className="ml-0.5 shrink-0 font-mono text-[10.5px] text-slate-400">{span > 0 ? `${span} 个` : '范围无效'}</span>
+            </div>
+            <div className="mt-1 flex flex-wrap items-center gap-1">
+              {COMMON_PORTS.map((pt) => (
+                <button key={pt} onClick={() => { setPortFrom(pt); setPortTo(pt); }}
+                  className={`rounded border px-1.5 py-[1px] font-mono text-[10px] ${portFrom === pt && portTo === pt ? 'border-blue-300 bg-blue-50 text-blue-600' : 'border-slate-200 bg-white text-slate-500 hover:border-blue-300 hover:text-blue-600'}`}>
+                  {pt}
+                </button>
+              ))}
+              <span className="ml-1 text-[10px] text-slate-400">点预设=单端口，起始≠结束 则整段扫描</span>
+            </div>
+          </div>
+          <div><Label>探测间隔（每轮）</Label><Num value={interval} onChange={setInterval_} min={50} max={60000} w="w-full" suffix="ms" /></div>
           <div><Label>连接超时</Label><Num value={timeout} onChange={setTimeout_} min={100} max={60000} w="w-full" suffix="ms" /></div>
           <div><Label>探测次数{forever ? '（永远）' : ''}</Label><Num value={count} onChange={setCount} min={1} max={999999} w="w-full" /></div>
         </div>
