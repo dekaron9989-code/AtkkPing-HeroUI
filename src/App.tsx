@@ -593,11 +593,6 @@ export default function App() {
     }
   };
 
-  /* 传给 memo 行的回调必须稳定，否则 memo 形同虚设 */
-  const rowCtxRef = useRef(openCtx);
-  rowCtxRef.current = openCtx;
-  const rowCtx = useCallback((e: React.MouseEvent, l: LineItem) => { rowCtxRef.current(e, l); }, []);
-
   const startDrag = (e: React.MouseEvent) => {
     if (e.button !== 0) return;
     const el = e.target as HTMLElement;
@@ -615,6 +610,12 @@ export default function App() {
       top: Math.max(8, Math.min(e.clientY, window.innerHeight - 226)),
     });
   };
+
+  /* 传给 memo 行的回调必须稳定，否则 memo 形同虚设 */
+  const rowCtxRef = useRef(openCtx);
+  rowCtxRef.current = openCtx;
+  const rowCtx = useCallback((e: React.MouseEvent, l: LineItem) => { rowCtxRef.current(e, l); }, []);
+
 
   /* 右键菜单按真实尺寸夹取边界：不再用固定 190px 估算，避免贴底/贴右溢出 */
   useEffect(() => {
