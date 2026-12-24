@@ -240,7 +240,7 @@ namespace AtkkPingHeroUI
             catch { }
         }
 
-        public string Version() { return "1.4.4"; }
+        public string Version() { return "1.4.5"; }
         /* ---------------- PTR 反查（带缓存 + 400ms 超时，逐跳不卡主线） ---------------- */
         private string PtrOf(string ip)
         {
@@ -1561,7 +1561,7 @@ namespace AtkkPingHeroUI
                                 stream = ssl;
                             }
                             string hostHeader = port == (https ? 443 : 80) ? host : host + ":" + port;
-                            string req = "GET " + path + " HTTP/1.1\r\nHost: " + hostHeader + "\r\nUser-Agent: AtkkPing-HeroUI/1.4.4\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+                            string req = "GET " + path + " HTTP/1.1\r\nHost: " + hostHeader + "\r\nUser-Agent: AtkkPing-HeroUI/1.4.5\r\nAccept: */*\r\nConnection: close\r\n\r\n";
                             byte[] reqBytes = Encoding.ASCII.GetBytes(req);
                             var swReq = Stopwatch.StartNew();
                             stream.Write(reqBytes, 0, reqBytes.Length);

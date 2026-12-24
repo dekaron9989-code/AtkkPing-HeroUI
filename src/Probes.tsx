@@ -6,6 +6,7 @@ import {
   Square, Timer, Trash2, Upload, Wifi, WifiOff, XCircle,
 } from 'lucide-react';
 import { atkk } from './bridge';
+import { PaneGrip, useSideWidth, useSort, SortTh, sortList } from './pane';
 
 type Iface = { name: string; description: string; ip: string };
 type Line = { id: number; line: string; level: string; rtt?: number | null };
@@ -63,7 +64,7 @@ function StatGrid({ stats, labels }: { stats: Stats; labels?: { sent?: string; a
 function Console({ lines, clear }: { lines: Line[]; clear: () => void }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => { const el = ref.current; if (!el) return; const id = requestAnimationFrame(() => el.scrollTo({ top: el.scrollHeight })); return () => cancelAnimationFrame(id); }, [lines]);
-  const color = (lv: string) => lv === 'summary' ? 'text-amber-600 font-semibold' : lv === 'timeout' ? 'text-rose-600' : lv === 'error' ? 'text-red-600' : lv === 'header' ? 'text-sky-700' : 'text-emerald-700';
+  const color = (lv: string) => lv === 'summary' ? 'text-slate-700 font-semibold' : lv === 'timeout' ? 'text-rose-600' : lv === 'error' ? 'text-red-600' : lv === 'header' ? 'text-sky-700' : 'text-emerald-700';
   const text = () => lines.map((l) => l.line).join('\r\n');
   const copy = async () => { try { await navigator.clipboard.writeText(text()); addToast({ title: '已复制输出', color: 'success', timeout: 1500 }); } catch {} };
   const save = async () => { try { const r = await atkk.exportText(text(), 'AtkkPing-probe-output.txt'); if (r && r.ok) addToast({ title: '输出已保存', description: r.path, color: 'success', timeout: 1800 }); } catch {} };
@@ -196,6 +197,7 @@ export function TcpPanel({ ifaces }: { ifaces: Iface[] }) {
   const [forever, setForever] = useState(false);
   const [sourceIp, setSourceIp] = useState('');
   const { lines, setLines, stats, running, start, stop } = useProbe('tcp');
+  const side = useSideWidth('tcp', 330);
   /* 只记「握手成功」的端口：port → 握手耗时。失败的端口不进入这张表，也就不会显示。 */
   const [opens, setOpens] = useState<Record<number, number | null>>({});
   const [view, setView] = useState<'ports' | 'log'>('ports');
@@ -223,7 +225,7 @@ export function TcpPanel({ ifaces }: { ifaces: Iface[] }) {
   };
   return (
     <div className="flex h-[calc(100vh-48px)] min-h-0 gap-3 p-3">
-      <aside className={`${cardCls} flex w-[330px] shrink-0 flex-col gap-3 p-4`}>
+      <aside className={`${cardCls} flex shrink-0 flex-col gap-3 p-4`} style={{ width: side.width }}>
         <div className="section-caption"><Server size={14} /> TCP 端口连通探测</div>
         <div><Label>目标主机</Label><Input size="sm" value={host} onValueChange={setHost} placeholder="IP 或域名，如 example.com" startContent={<Globe size={15} className="text-blue-500" />} classNames={{ inputWrapper: `${inputCls.inputWrapper} h-9 min-h-9 !px-3`, input: 'font-mono !text-[13px] !text-slate-800' }} /></div>
         <div className="grid grid-cols-2 gap-3">
@@ -264,6 +266,7 @@ export function TcpPanel({ ifaces }: { ifaces: Iface[] }) {
         <div className="rounded-xl border border-sky-200/70 bg-sky-50/60 px-3 py-2 text-[11px] leading-relaxed text-sky-800/80">适用于服务器封禁 ICMP 的场景：对指定端口发起 TCP 三次握手并统计连接耗时。</div>
         <div className="mt-auto"><ProbeAction running={running} onStart={go} onStop={stop} /></div>
       </aside>
+      <PaneGrip onDown={side.onDown} onReset={side.reset} />
       <main className="flex min-w-0 flex-1 flex-col gap-3">
         <div className={`${cardCls} p-3`}>
           <div className="mb-2 flex items-center justify-between">
@@ -331,6 +334,7 @@ export function SubnetPanel({ localIp }: { localIp: string }) {
   const [cells, setCells] = useState<Record<number, Cell>>({});
   const [lastRound, setLastRound] = useState('');
   const [rounds, setRounds] = useState(0);
+  const side = useSideWidth('subnet', 310);
   useEffect(() => { setBase(defaultBase); }, [defaultBase]);
   useEffect(() => {
     const off = atkk.onEvent((ev) => {
@@ -375,7 +379,7 @@ export function SubnetPanel({ localIp }: { localIp: string }) {
   const avg = rtts.length ? (rtts.reduce((a, b) => a + b, 0) / rtts.length).toFixed(1) : '--';
   return (
     <div className="flex h-[calc(100vh-48px)] min-h-0 gap-3 p-3">
-      <aside className={`${cardCls} flex w-[310px] shrink-0 flex-col gap-3 p-4`}>
+      <aside className={`${cardCls} flex shrink-0 flex-col gap-3 p-4`} style={{ width: side.width }}>
         <div className="section-caption"><Network size={14} /> 网段 Ping（/24 · 自定义范围）</div>
         <div><Label>网段前缀</Label><Input size="sm" value={base} onValueChange={setBase} placeholder="例如 192.168.1" classNames={{ inputWrapper: `${inputCls.inputWrapper} h-9 min-h-9 !px-3`, input: 'font-mono !text-[13px] !text-slate-800' }} /></div>
         <div className="grid grid-cols-3 gap-2">
@@ -402,6 +406,7 @@ export function SubnetPanel({ localIp }: { localIp: string }) {
           <div className="pt-1 text-[11px] text-slate-400">每格对应一个 IP 的最后一段（{lo}–{hi}），悬停可查看完整 IP、延迟与丢包率。{lastRound && <><br />最近完成：{lastRound}</>}</div>
         </div>
       </aside>
+      <PaneGrip onDown={side.onDown} onReset={side.reset} />
       <main className="flex min-w-0 flex-1 flex-col gap-3">
         <div className={`${cardCls} flex min-h-0 flex-1 flex-col p-4`}>
           <div className="mb-3 flex items-center justify-between">
@@ -409,7 +414,7 @@ export function SubnetPanel({ localIp }: { localIp: string }) {
             <div className="font-mono text-[11.5px] text-slate-500">在线 {online} · 未响应 {offline} · 待探测 {Math.max(0, nodeCount - probed)}</div>
           </div>
           <div className="console-scroll min-h-0 flex-1">
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(16, minmax(0, 1fr))', gap: '5px' }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(46px, 1fr))', gap: '5px' }}>
               {Array.from({ length: nodeCount }, (_, idx) => {
                 const n = lo + idx; const c = cells[n];
                 const tip = `${cleanBase()}.${n} · ` + (!c ? '待探测' : `${c.ok ? '在线' : '无响应'} · 最后延迟 ${c.last ?? '--'}ms · 成功 ${c.recv || 0}/${c.sent || 0}`);
@@ -443,11 +448,12 @@ export function HttpPanel({ ifaces }: { ifaces: Iface[] }) {
   const [sourceIp, setSourceIp] = useState('');
   const [ignoreCert, setIgnoreCert] = useState(false);
   const { lines, setLines, stats, running, start, stop } = useProbe();
+  const side = useSideWidth('http', 350);
   const switchProto = (p: 'http' | 'https') => { setProtocol(p); if (p === 'https' && port === 80) setPort(443); if (p === 'http' && port === 443) setPort(80); };
   const go = () => start({ mode: protocol, host: host.trim(), port, path: path || '/', interval, timeout: Math.max(timeout, 300), count: forever ? 1 : count, forever, sourceIp, tlsInsecure: ignoreCert });
   return (
     <div className="flex h-[calc(100vh-48px)] min-h-0 gap-3 p-3">
-      <aside className={`${cardCls} flex w-[350px] shrink-0 flex-col gap-3 p-4`}>
+      <aside className={`${cardCls} flex shrink-0 flex-col gap-3 p-4`} style={{ width: side.width }}>
         <div className="section-caption"><ShieldCheck size={14} /> HTTP / HTTPS 探测</div>
         <div className="grid grid-cols-2 gap-2 rounded-xl bg-slate-100/80 p-1">
           {(['http', 'https'] as const).map((p) => <button key={p} onClick={() => switchProto(p)} className={`rounded-lg py-1.5 text-[12.5px] font-semibold transition ${protocol === p ? 'bg-white text-blue-600 shadow-sm' : 'text-slate-500'}`}>{p === 'http' ? 'HTTP' : 'HTTPS'}</button>)}
@@ -468,6 +474,7 @@ export function HttpPanel({ ifaces }: { ifaces: Iface[] }) {
         <div className="rounded-xl border border-indigo-200/70 bg-indigo-50/60 px-3 py-2 text-[11px] leading-relaxed text-indigo-800/80">每轮记录 DNS/建连、TLS 握手（HTTPS）、首字节 TTFB、响应状态码与总耗时。HTTPS 默认校验证书，自签 / 过期 / 域名不符判失败；结果行会带协商协议与证书剩余天数。</div>
         <div className="mt-auto"><ProbeAction running={running} onStart={go} onStop={stop} /></div>
       </aside>
+      <PaneGrip onDown={side.onDown} onReset={side.reset} />
       <main className="flex min-w-0 flex-1 flex-col gap-3">
         <div className={`${cardCls} p-3`}><div className="mb-2 section-caption"><Activity size={13} /> HTTP 探测统计</div><StatGrid stats={stats} labels={{ sent: '探测请求', avg: '平均总耗时' }} /></div>
         <Console lines={lines} clear={() => { setLines([]); }} />
@@ -513,6 +520,8 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
   const [hops, setHops] = useState<Record<number, Hop>>({});
   const [errorMsg, setErrorMsg] = useState('');
   const [routeNote, setRouteNote] = useState('');
+  const side = useSideWidth('mtr', 312);
+  const { sort, toggle } = useSort('mtr', { key: 'hop', dir: 1 });
   useEffect(() => {
     const off = atkk.onEvent((ev) => {
       if (ev.type === 'status') { setRunning(ev.status === 'running'); if (ev.status === 'running') { setErrorMsg(''); setRouteNote(''); } }
@@ -558,6 +567,7 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
   };
   const stop = async () => { await atkk.stop(); };
   const list = Object.values(hops).sort((a, b) => a.hop - b.hop);
+  const rows = sortList(list, sort, (h, k) => (h as any)[k]);
   const reached = list.find((h) => h.reached);
   const maxRtt = Math.max(50, ...list.map((h) => h.last || 0));
 
@@ -591,7 +601,7 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
 
   return (
     <div className="flex h-[calc(100vh-48px)] min-h-0 gap-3 p-3">
-      <aside className={`${cardCls} flex w-[312px] shrink-0 flex-col gap-3 overflow-y-auto p-3.5`}>
+      <aside className={`${cardCls} flex shrink-0 flex-col gap-3 overflow-y-auto p-3.5`} style={{ width: side.width }}>
         <div className="section-caption"><Route size={14} /> 路由追踪（逐跳 ICMP）</div>
         <div><Label>目标主机</Label><Input size="sm" value={host} onValueChange={setHost} placeholder="IP 或域名" startContent={<Route size={15} className="text-blue-500" />} classNames={{ inputWrapper: `${inputCls.inputWrapper} h-9 min-h-9 !px-3`, input: 'font-mono !text-[13px] !text-slate-800' }} /></div>
         <div className="grid grid-cols-2 gap-3">
@@ -626,6 +636,7 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
           <div className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-full bg-slate-300" /> 无响应（* * *）</div>
         </div>
       </aside>
+      <PaneGrip onDown={side.onDown} onReset={side.reset} />
       <main className="flex min-w-0 flex-1 flex-col gap-3">
         <div className={`${cardCls} flex min-h-0 flex-1 flex-col p-3`}>
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -645,31 +656,31 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
               <button className="ml-auto text-amber-600/70 hover:text-amber-800" onClick={() => setRouteNote('')}>知道了</button>
             </div>
           )}
-          <div className="console-scroll min-h-0 flex-1">
+          <div className="tbl-scroll min-h-0 flex-1">
             {list.length === 0 ? (
               <div className="flex h-[260px] flex-col items-center justify-center gap-2 text-slate-400">
                 <Route size={22} className="opacity-50" />
                 <span className="text-[12.5px]">{running ? '正在逐跳探测，第 1 跳结果稍后出现…' : errorMsg ? '请检查目标地址或网络环境后重试' : '点击「开始」进行逐跳路由追踪'}</span>
               </div>
             ) : (
-              <table className="w-full border-separate border-spacing-y-1 text-left text-[12px]">
+              <table className="tbl-sticky w-full border-separate border-spacing-y-1 text-left text-[12px]" style={{ minWidth: 820 }}>
                 <thead className="text-[10.5px] uppercase tracking-wide text-slate-400">
                   <tr>
-                    <th className="w-11 pl-2">跳</th>
-                    <th className="w-[150px]">节点</th>
-                    <th className="w-[124px]">地址</th>
+                    <SortTh k="hop" sort={sort} onToggle={toggle} className="w-11 pl-2">跳</SortTh>
+                    <SortTh k="name" sort={sort} onToggle={toggle} className="w-[150px]">节点</SortTh>
+                    <SortTh k="address" sort={sort} onToggle={toggle} className="w-[124px]">地址</SortTh>
                     <th className="w-[92px]">延迟</th>
-                    <th className="w-[46px] text-right">最后</th>
-                    <th className="w-[46px] text-right">平均</th>
-                    <th className="w-[46px] text-right">最好</th>
-                    <th className="w-[46px] text-right">最差</th>
-                    <th className="w-[44px] text-right">偏差</th>
-                    <th className="w-[84px] text-right">丢包</th>
-                    <th className="w-[46px] pr-2 text-right">发送</th>
+                    <SortTh k="last" sort={sort} onToggle={toggle} className="w-[46px] text-right">最后</SortTh>
+                    <SortTh k="avg" sort={sort} onToggle={toggle} className="w-[46px] text-right">平均</SortTh>
+                    <SortTh k="best" sort={sort} onToggle={toggle} className="w-[46px] text-right">最好</SortTh>
+                    <SortTh k="worst" sort={sort} onToggle={toggle} className="w-[46px] text-right">最差</SortTh>
+                    <SortTh k="stdev" sort={sort} onToggle={toggle} className="w-[44px] text-right">偏差</SortTh>
+                    <SortTh k="loss" sort={sort} onToggle={toggle} className="w-[84px] text-right">丢包</SortTh>
+                    <SortTh k="sent" sort={sort} onToggle={toggle} className="w-[46px] pr-2 text-right">发送</SortTh>
                   </tr>
                 </thead>
                 <tbody>
-                  {list.map((h) => {
+                  {rows.map((h) => {
                     const w = h.last !== null ? Math.max(4, Math.min(100, (h.last / maxRtt) * 100)) : 0;
                     const dot = h.reached ? 'bg-emerald-500' : h.recv > 0 ? 'bg-blue-500' : 'bg-slate-300';
                     return (
@@ -736,6 +747,7 @@ export function BatchPanel() {
   const [timeout, setTimeout_] = useState(1000);
   const [newHost, setNewHost] = useState(''); const [newNote, setNewNote] = useState(''); const [newGroup, setNewGroup] = useState('默认分组');
   const fileRef = useRef<HTMLInputElement>(null);
+  const side = useSideWidth('batch', 300);
   const startTimeRef = useRef<Record<string, number>>({});
   useEffect(() => { try { localStorage.setItem(STORE_KEY, JSON.stringify(targets)); } catch {} }, [targets]);
   useEffect(() => {
@@ -769,7 +781,7 @@ export function BatchPanel() {
   const templateDownload = () => { const blob = new Blob(['host,note,group\r\nexample.com,官网,DNS\r\n223.5.5.5,阿里DNS,公共DNS\r\n192.168.1.1,网关,内网\r\n'], { type: 'text/csv;charset=utf-8' }); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'atkkping-hosts-template.csv'; a.click(); URL.revokeObjectURL(a.href); };
   return (
     <div className="flex h-[calc(100vh-48px)] min-h-0 gap-3 p-3">
-      <aside className={`${cardCls} flex w-[300px] shrink-0 flex-col gap-3 p-4`}>
+      <aside className={`${cardCls} flex shrink-0 flex-col gap-3 p-4`} style={{ width: side.width }}>
         <div className="section-caption"><Database size={14} /> 批量 Ping / 主机清单</div>
         <div className="grid grid-cols-2 gap-3">
           <div><Label>批量间隔</Label><Num value={interval} onChange={setInterval_} min={200} max={60000} w="w-full" suffix="ms" /></div>
@@ -797,6 +809,7 @@ export function BatchPanel() {
         <div className="rounded-xl border border-sky-200/70 bg-sky-50/60 px-3 py-2 text-[11px] leading-relaxed text-sky-800/80">txt 每行一个主机（可写 <span className="font-mono">host 备注 分组</span> 或逗号分隔）；csv 列：<span className="font-mono">host,note,group</span>。清单保存在本地。</div>
         <div className="mt-auto"><ProbeAction running={running} onStart={go} onStop={stop} /></div>
       </aside>
+      <PaneGrip onDown={side.onDown} onReset={side.reset} />
       <main className="flex min-w-0 flex-1 flex-col gap-3">
         <div className={`${cardCls} flex min-h-0 flex-1 flex-col p-3`}>
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
@@ -806,9 +819,9 @@ export function BatchPanel() {
               {groups.map((g) => <button key={g} onClick={() => setGroupFilter(g)} className={`rounded-full border px-2.5 py-[2px] text-[11px] transition ${groupFilter === g ? 'border-blue-300 bg-blue-50 text-blue-600' : 'border-slate-200 bg-white text-slate-500 hover:text-slate-700'}`}>{g}</button>)}
             </div>
           </div>
-          <div className="console-scroll min-h-0 flex-1">
+          <div className="tbl-scroll min-h-0 flex-1">
             {targets.length === 0 ? <div className="flex h-[300px] flex-col items-center justify-center gap-2 text-slate-400"><Network size={24} className="opacity-40" /><span className="text-[12px]">导入主机清单或手动添加主机后开始批量监控</span></div> : (
-              <table className="w-full border-separate border-spacing-y-1 text-left text-[12px]">
+              <table className="tbl-sticky w-full border-separate border-spacing-y-1 text-left text-[12px]" style={{ minWidth: 900 }}>
                 <thead className="text-[10.5px] uppercase tracking-wide text-slate-400"><tr><th className="w-8 pl-2">启用</th><th className="w-44">主机</th><th className="w-28">备注</th><th className="w-24">分组</th><th className="w-20">状态</th><th className="w-14 text-right">发送</th><th className="w-16 text-right">丢包</th><th className="w-16 text-right">平均</th><th className="w-28 text-right">最小 / 最大</th><th className="w-20 text-right">最后</th><th className="w-8"></th></tr></thead>
                 <tbody>
                   {visible.map((t) => { const r = rows[t.id] || {}; const loss = r.loss ?? 0; return (

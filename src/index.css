@@ -279,13 +279,17 @@ html, body, #root {
   contain: paint;
 }
 
-/* ============ 全局字体尺寸优化（各页面统一放大偏小字号） ============ */
-.text-\[9px\], .text-\[9\.5px\] { font-size: 11px !important; }
-.text-\[10px\], .text-\[10\.5px\] { font-size: 11.5px !important; }
-.text-\[11px\], .text-\[11\.5px\] { font-size: 12.5px !important; }
-.text-\[12px\] { font-size: 13px !important; }
-.section-caption { font-size: 12.5px !important; letter-spacing: 0.04em; }
+/* ============ 字号阶梯（v1.4.5：收敛成三档 11 / 12 / 13） ============
+   原来 9 / 9.5 / 10 / 10.5 / 11 / 11.5 / 12 七种混用，同一屏能看到三种「辅助字号」。
+   这里把相近的收进同一档，DOM 里不用改动。 */
+.text-\[9px\], .text-\[9\.5px\], .text-\[10px\] { font-size: 11px !important; }
+.text-\[10\.5px\], .text-\[11px\] { font-size: 12px !important; }
+.text-\[11\.5px\], .text-\[12px\] { font-size: 13px !important; }
+.section-caption { font-size: 13px !important; letter-spacing: 0.04em; }
 .stat-tile .font-mono { letter-spacing: -0.01em; }
+
+/* 数字等宽：RTT 从 9ms 跳到 100ms 时整行不再左右抖 */
+.font-mono, .stat-tile, table, .tabular-nums { font-variant-numeric: tabular-nums; }
 
 /* ================= v1.1 横版工作区 ================= */
 .workspace {
@@ -460,3 +464,204 @@ html, body, #root {
   text-align: left;
 }
 .menu-item:hover { background: #f1f5f9; }
+
+/* ============================================================
+   v1.4.5 · 键盘焦点环
+   全站原来 0 处 focus-visible：Tab 走到原生 checkbox / 自定义按钮时
+   完全看不出焦点在哪。这里统一补一圈 2px 外描边。 */
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[role="button"]:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid #1677ff !important;
+  outline-offset: 2px !important;
+}
+
+/* ============================================================
+   v1.4.5 · 表格：表头吸顶 + 横向滚动
+   路由追踪 11 列、多目标 11 列，窗口拉到最小 960 宽时列被挤成一团，
+   长列表滚下去也看不到列名。 */
+.tbl-scroll { overflow: auto; }
+.tbl-scroll::-webkit-scrollbar { width: 7px; height: 7px; }
+.tbl-scroll::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.45);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+.tbl-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.75);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+.tbl-sticky thead th {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: #f6f9fd;
+  padding-top: 5px;
+  padding-bottom: 5px;
+  white-space: nowrap;
+  box-shadow: inset 0 -1px 0 rgba(226, 232, 240, 0.95);
+}
+.tbl-sticky thead th button {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-weight: inherit;
+  letter-spacing: inherit;
+}
+.tbl-sort-idle { color: #cbd5e1; }
+.tbl-sort-on { color: #1677ff; }
+
+/* ============================================================
+   v1.4.5 · 左参数栏拖拽分隔条 */
+.pane-grip {
+  width: 7px;
+  flex: none;
+  align-self: stretch;
+  cursor: col-resize;
+  position: relative;
+}
+.pane-grip::after {
+  content: "";
+  position: absolute;
+  left: 3px;
+  right: 3px;
+  top: 6px;
+  bottom: 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.28);
+}
+.pane-grip:hover::after { background: rgba(22, 119, 255, 0.55); }
+.pane-grip:active::after { background: rgba(22, 119, 255, 0.85); }
+
+/* 图标尺寸统一：菜单项 / 右键菜单一律 14px（原来 13 / 15 混用） */
+.menu-item svg, .ctx-item svg { width: 14px; height: 14px; }
+
+/* ============================================================
+   v1.4.5 · 深色主题
+   策略：保留现有的浅色玻璃卡语言，只把「底色 / 卡片 / 边框 / 文字」
+   这几层换成深色；语义色（emerald / rose / blue / amber）不动。
+   html[data-theme] 由 App 按 localStorage → 系统偏好解析后写入。 */
+html[data-theme="dark"] { color-scheme: dark; }
+html[data-theme="dark"],
+html[data-theme="dark"] body,
+html[data-theme="dark"] #root { background: #0b1220; color: #e2e8f0; }
+
+html[data-theme="dark"] .app-shell {
+  background:
+    radial-gradient(560px 320px at 8% -6%, rgba(59, 130, 246, 0.16), transparent 62%),
+    radial-gradient(520px 340px at 96% 4%, rgba(124, 58, 237, 0.14), transparent 62%),
+    linear-gradient(180deg, #0b1220 0%, #0d1524 100%);
+}
+html[data-theme="dark"] .app-shell::before {
+  background-image: radial-gradient(rgba(148, 163, 184, 0.16) 0.7px, transparent 0.7px);
+}
+html[data-theme="dark"] .spotlight {
+  background: radial-gradient(360px circle at var(--mx) var(--my), rgba(59, 130, 246, 0.10), transparent 65%);
+}
+html[data-theme="dark"] .titlebar {
+  background: rgba(15, 23, 42, 0.86);
+  border-bottom-color: rgba(51, 65, 85, 0.9);
+}
+html[data-theme="dark"] .glass-card {
+  background: rgba(17, 24, 39, 0.92);
+  border-color: rgba(51, 65, 85, 0.9);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 10px 26px -18px rgba(0, 0, 0, 0.7);
+}
+html[data-theme="dark"] .glass-card:hover {
+  border-color: rgba(96, 165, 250, 0.35);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35), 0 16px 34px -20px rgba(59, 130, 246, 0.5);
+}
+html[data-theme="dark"] .hero-card {
+  background: linear-gradient(135deg, #111c2e 0%, #101a29 55%, #0f1b2c 100%);
+  border-color: rgba(59, 130, 246, 0.28);
+}
+html[data-theme="dark"] .stat-tile {
+  background: linear-gradient(160deg, #111c2e, #0d1524);
+  border-color: #1e293b;
+}
+html[data-theme="dark"] .console-panel {
+  background: linear-gradient(180deg, #0e1726, #0b1220);
+  border-color: #1e293b;
+}
+html[data-theme="dark"] .console-panel::before {
+  background: repeating-linear-gradient(0deg, transparent 0px, transparent 3px, rgba(148, 163, 184, 0.03) 4px);
+}
+html[data-theme="dark"] .win-btn { color: #94a3b8; }
+html[data-theme="dark"] .win-btn:hover { background: rgba(148, 163, 184, 0.14); color: #e2e8f0; }
+html[data-theme="dark"] .win-btn.close:hover { background: rgba(244, 63, 94, 0.92); color: #fff; }
+
+html[data-theme="dark"] .static-card,
+html[data-theme="dark"] .about-card,
+html[data-theme="dark"] .menu-pop,
+html[data-theme="dark"] .ctx-menu {
+  background: #111827;
+  border-color: #1f2937;
+  color: #e2e8f0;
+  box-shadow: 0 18px 48px -20px rgba(0, 0, 0, 0.8);
+}
+html[data-theme="dark"] .static-head { color: #e2e8f0; }
+html[data-theme="dark"] .static-x:hover { color: #e2e8f0; background: #1e293b; }
+html[data-theme="dark"] .menu-item:hover,
+html[data-theme="dark"] .ctx-item:hover { background: rgba(59, 130, 246, 0.16); color: #93c5fd; }
+html[data-theme="dark"] .ctx-item { color: #cbd5e1; }
+html[data-theme="dark"] .tbl-sticky thead th {
+  background: #0e1726;
+  box-shadow: inset 0 -1px 0 rgba(51, 65, 85, 0.95);
+}
+html[data-theme="dark"] button:focus-visible,
+html[data-theme="dark"] a:focus-visible,
+html[data-theme="dark"] input:focus-visible,
+html[data-theme="dark"] select:focus-visible,
+html[data-theme="dark"] textarea:focus-visible,
+html[data-theme="dark"] [role="button"]:focus-visible,
+html[data-theme="dark"] [tabindex]:focus-visible {
+  outline-color: #60a5fa !important;
+}
+
+/* 深色下的工具类映射：项目里底色 / 边框 / 文字都由这几个 Tailwind 类承担，
+   在这里集中改写，避免逐个组件加 dark: 变体。 */
+html[data-theme="dark"] .bg-white,
+html[data-theme="dark"] .bg-white\/70,
+html[data-theme="dark"] .bg-white\/80 { background-color: #111c2e !important; }
+html[data-theme="dark"] .bg-slate-50,
+html[data-theme="dark"] .bg-slate-50\/70,
+html[data-theme="dark"] .bg-slate-50\/80,
+html[data-theme="dark"] .bg-slate-100,
+html[data-theme="dark"] .bg-slate-100\/80 { background-color: #0f1a2b !important; }
+html[data-theme="dark"] .border-slate-200,
+html[data-theme="dark"] .border-slate-200\/80,
+html[data-theme="dark"] .border-slate-100 { border-color: #1f2937 !important; }
+html[data-theme="dark"] .text-slate-900 { color: #f1f5f9 !important; }
+html[data-theme="dark"] .text-slate-800 { color: #e2e8f0 !important; }
+html[data-theme="dark"] .text-slate-700 { color: #cbd5e1 !important; }
+html[data-theme="dark"] .text-slate-600 { color: #a8b5c8 !important; }
+html[data-theme="dark"] .text-slate-500 { color: #94a3b8 !important; }
+html[data-theme="dark"] .text-slate-400 { color: #7b8ba3 !important; }
+html[data-theme="dark"] .text-slate-300 { color: #64748b !important; }
+/* Tailwind 的 !text-… 是独立的类名（带转义），上面那组选择器匹配不到，必须单列 */
+html[data-theme="dark"] .\!text-slate-800 { color: #e2e8f0 !important; }
+html[data-theme="dark"] .\!text-slate-600 { color: #a8b5c8 !important; }
+/* 语义浅底在深色下压暗，避免大片高亮块；文字色仍走各自的语义色 */
+html[data-theme="dark"] .bg-blue-50,
+html[data-theme="dark"] .bg-blue-50\/40 { background-color: rgba(30, 64, 175, 0.26) !important; }
+html[data-theme="dark"] .bg-sky-50,
+html[data-theme="dark"] .bg-sky-50\/50,
+html[data-theme="dark"] .bg-sky-50\/60 { background-color: rgba(3, 105, 161, 0.22) !important; }
+html[data-theme="dark"] .bg-indigo-50,
+html[data-theme="dark"] .bg-indigo-50\/60 { background-color: rgba(67, 56, 202, 0.24) !important; }
+html[data-theme="dark"] .bg-emerald-50,
+html[data-theme="dark"] .bg-emerald-50\/80 { background-color: rgba(6, 95, 70, 0.28) !important; }
+html[data-theme="dark"] .bg-rose-50 { background-color: rgba(159, 18, 57, 0.24) !important; }
+html[data-theme="dark"] .bg-amber-50,
+html[data-theme="dark"] .bg-amber-50\/70,
+html[data-theme="dark"] .bg-amber-50\/80 { background-color: rgba(146, 64, 14, 0.26) !important; }
+html[data-theme="dark"] .bg-violet-50,
+html[data-theme="dark"] .bg-fuchsia-50,
+html[data-theme="dark"] .bg-orange-50 { background-color: rgba(91, 33, 182, 0.22) !important; }
+html[data-theme="dark"] .bg-slate-200\/70 { background-color: #1e293b !important; }

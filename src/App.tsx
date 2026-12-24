@@ -5,15 +5,17 @@ import {
   Radio, RadioGroup, Tooltip, addToast,
 } from '@heroui/react';
 import {
-  Activity, AlertTriangle, ArrowUpRight, ChevronDown, Copy, Database, Download, FileSpreadsheet,
-  FileText, FolderOpen, Gauge, Globe2, Info, Maximize2, Minimize2, Minus, Monitor, Play, Radar, RadioTower, RotateCcw, Save,
-  Send, ShieldAlert, SlidersHorizontal, Sparkles, Square, Terminal, Timer, Trash2, WifiOff, X,
+  Activity, AlertTriangle, ArrowDownToLine, ArrowUpRight, Bookmark, ChevronDown, Copy, Database, Download, FileSpreadsheet,
+  FileText, FolderOpen, Gauge, Globe2, Info, Maximize2, Minimize2, Minus, Monitor, Moon, Play, Radar, RadioTower, RotateCcw, Save,
+  Send, ShieldAlert, SlidersHorizontal, Sparkles, Square, Sun, Terminal, Timer, Trash2, WifiOff, X,
 } from 'lucide-react';
 import { atkk } from './bridge';
 import { TcpPanel, HttpPanel, MtrPanel, BatchPanel, SubnetPanel, SourceSelect } from './Probes';
 import { MultiPanel } from './MultiPanel';
 import { IpLookupModal } from './IpLookup';
 import { Timeline } from './Timeline';
+import { PaneGrip, useSideWidth } from './pane';
+import { applyTheme, loadThemeMode, resolveTheme, THEME_KEY, type ThemeMode } from './theme';
 import appIcon from '../assets/icon.png';
 
 type UiState = { paramsOpen: boolean; stopOpen: boolean; alertOpen?: boolean; mode?: string };
@@ -63,14 +65,31 @@ type Stat = {
 
 type LineItem = { id: number; line: string; level: string; category?: string; seq?: number; rtt?: number; size?: number; tooLate?: boolean };
 
-/* 日志行 memo 化：最快 Ping 时每帧都会追加一行，原来整表 500 行每帧全量 diff，
-   长跑时 CPU 一直挂在渲染上。行内容按 id 不再变化，只让新行挂载即可。
-   顺手修掉 rtt=null 也当成 0ms 显示成「<1ms」的老瑕疵。 */
-const LogRow = memo(function LogRow({ l, tone, onCtx }: { l: LineItem; tone: string; onCtx: (e: React.MouseEvent, l: LineItem) => void }) {
+/* v1.4.5 · 参数预设：只存「探测参数」，站点/界面状态不进来 */
+type Preset = { id: string; name: string; cfg: Partial<Config> };
+const PRESET_KEY = 'atkk_presets_v1';
+const PRESET_FIELDS: (keyof Config)[] = [
+  'interval', 'ignoreInterval', 'count', 'forever', 'ttl', 'dataSize', 'df',
+  'dataSizeMode', 'rangeFrom', 'rangeTo', 'repeatPerSize', 'sourceIp',
+  'stopOn', 'stopAfterSeconds', 'stopOnError',
+];
+function loadPresets(): Preset[] {
+  try {
+    const j = JSON.parse(localStorage.getItem(PRESET_KEY) || '[]');
+    return Array.isArray(j) ? j.filter((p) => p && typeof p.name === 'string') : [];
+  } catch { return []; }
+}
+
+/* 日志行 memo 化：最快 Ping 时每帧都会追加一行，原来整表整页 diff。
+   dense=true 时进入虚拟滚动模式：固定 21px 行高 + 单行省略，长行用 title 看全文。 */
+const LogRow = memo(function LogRow({ l, tone, onCtx, dense }: {
+  l: LineItem; tone: string; onCtx: (e: React.MouseEvent, l: LineItem) => void; dense?: boolean;
+}) {
   return (
-    <div onContextMenu={(e) => onCtx(e, l)} className={`flex items-start gap-1.5 ${tone}`}>
+    <div onContextMenu={(e) => onCtx(e, l)} title={dense ? l.line : undefined}
+      className={`flex items-start gap-1.5 ${tone} ${dense ? 'h-[21px] overflow-hidden' : ''}`}>
       {l.seq !== undefined && <span className="mt-[2px] shrink-0 rounded bg-slate-100 px-1 text-[10px] text-slate-500">#{l.seq}</span>}
-      <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{l.line}</span>
+      <span className={`min-w-0 flex-1 ${dense ? 'truncate whitespace-nowrap' : 'whitespace-pre-wrap break-words'}`}>{l.line}</span>
       {typeof l.rtt === 'number' && (
         <span className={`mt-[1px] shrink-0 rounded px-1.5 text-[10px] ${l.tooLate ? 'bg-amber-100 text-amber-700' : 'bg-emerald-50 text-emerald-600'}`}>
           {l.rtt < 1 ? '<1ms' : `${l.rtt}ms`}
@@ -266,7 +285,7 @@ function StaticModal({ open, onClose, title, icon, width = 440, footer, children
         <div className="static-head">
           {icon}
           <span>{title}</span>
-          <button className="static-x" type="button" onClick={onClose}>×</button>
+          <button className="static-x" type="button" aria-label="关闭" onClick={onClose}>×</button>
         </div>
         <div className="static-body">{children}</div>
         {footer && <div className="static-foot">{footer}</div>}
@@ -301,7 +320,7 @@ export default function App() {
   const [history, setHistory] = useState<HistoryPoint[]>([]);
   const [status, setStatus] = useState<'idle' | 'running' | 'stopped'>('idle');
   const [filter, setFilter] = useState<'all' | 'reply' | 'timeout' | 'error'>('all');
-  const [modal, setModal] = useState<null | 'dataSize' | 'pingLog' | 'notice' | 'about' | 'permission'>(null);
+  const [modal, setModal] = useState<null | 'dataSize' | 'pingLog' | 'notice' | 'about' | 'permission' | 'preset'>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [localIp, setLocalIp] = useState('127.0.0.1');
   const [version, setVersion] = useState('1.3.3');
@@ -315,10 +334,21 @@ export default function App() {
   const [mode, setMode] = useState<'icmp' | 'tcp' | 'http' | 'mtr' | 'batch' | 'subnet' | 'multi'>('icmp');
   const [miniOn, setMiniOn] = useState(false);
   const [ipLookup, setIpLookup] = useState<{ open: boolean; ip: string }>({ open: false, ip: '' });
+  /* v1.4.5：主题、结果区跟随、虚拟滚动、参数预设 */
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => loadThemeMode());
+  const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>(() => resolveTheme(loadThemeMode()));
+  const [follow, setFollow] = useState(true);
+  const [vScroll, setVScroll] = useState(0);
+  const [vHeight, setVHeight] = useState(420);
+  const [presets, setPresets] = useState<Preset[]>(() => loadPresets());
+  const [presetName, setPresetName] = useState('');
+  const [presetSel, setPresetSel] = useState('');
+  const side = useSideWidth('icmp', 356);
   const [ifaces, setIfaces] = useState<{ name: string; description: string; ip: string }[]>([]);
   const [gateway, setGateway] = useState('192.168.1.1');
   const lineId = useRef(0);
   const consoleRef = useRef<HTMLDivElement>(null);
+  const virtualRef = useRef(false);
 
   const patch = useCallback((p: Partial<Config>) => setConfig((c) => ({ ...c, ...p })), []);
   const patchNested = useCallback(<K extends 'stopOn' | 'stopAfterSeconds' | 'logSettings' | 'ui' | 'alert'>(key: K, p: Partial<Config[K]>) => {
@@ -326,6 +356,48 @@ export default function App() {
   }, []);
 
   const hostError = useMemo(() => validateHost(config.host), [config.host]);
+
+  /* 主题：写到 html[data-theme] 并记忆；auto 时跟系统切换实时生效 */
+  useEffect(() => {
+    try { localStorage.setItem(THEME_KEY, themeMode); } catch {}
+    setResolvedTheme(applyTheme(themeMode));
+    if (themeMode !== 'auto') return;
+    let mq: MediaQueryList | null = null;
+    try { mq = window.matchMedia('(prefers-color-scheme: dark)'); } catch { return; }
+    const onChange = () => setResolvedTheme(applyTheme('auto'));
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, [themeMode]);
+
+  const cycleTheme = useCallback(() => {
+    const order: ThemeMode[] = ['auto', 'light', 'dark'];
+    const next = order[(order.indexOf(themeMode) + 1) % order.length];
+    setThemeMode(next);
+    addToast({
+      title: `主题：${next === 'auto' ? `跟随系统（当前${resolveTheme('auto') === 'dark' ? '深色' : '浅色'}）` : next === 'light' ? '浅色' : '深色'}`,
+      timeout: 1400,
+    });
+  }, [themeMode]);
+
+  /* 参数预设：localStorage 持久化，只存探测参数 */
+  const savePresets = useCallback((next: Preset[]) => {
+    setPresets(next);
+    try { localStorage.setItem(PRESET_KEY, JSON.stringify(next)); } catch {}
+  }, []);
+  const applyPreset = useCallback((p: Preset) => {
+    setConfig((c) => ({ ...c, ...p.cfg, ui: c.ui }));
+    addToast({ title: `已套用预设「${p.name}」`, timeout: 1600 });
+  }, []);
+  const commitPreset = useCallback(() => {
+    const name = presetName.trim() || config.host.trim() || `预设 ${presets.length + 1}`;
+    const cfg: Partial<Config> = {};
+    PRESET_FIELDS.forEach((k) => { (cfg as any)[k] = (config as any)[k]; });
+    savePresets([...presets.filter((x) => x.name !== name), { id: `p${Date.now()}`, name, cfg }]);
+    setPresetName('');
+    setModal(null);
+    setPresetSel(name);
+    addToast({ title: `预设「${name}」已保存`, timeout: 1600 });
+  }, [presetName, config, presets, savePresets]);
 
   useEffect(() => {
     let cleanup = () => {};
@@ -392,11 +464,24 @@ export default function App() {
   useEffect(() => {
     const el = consoleRef.current;
     if (!el) return;
+    setVHeight(el.clientHeight);
+    if (!follow) return;
     const id = requestAnimationFrame(() => {
-      el.scrollTo({ top: el.scrollHeight, behavior: 'auto' });
+      el.scrollTop = el.scrollHeight;
+      setVScroll(el.scrollTop);
     });
     return () => cancelAnimationFrame(id);
-  }, [lines, status, filter]);
+  }, [lines, status, filter, follow]);
+
+  /* 结果区滚动：手动往上翻就停跟随，滚回底部自动恢复；
+     虚拟列表模式下同一个 scrollTop 决定渲染窗口。 */
+  const onLogScroll = useCallback(() => {
+    const el = consoleRef.current;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+    setFollow((f) => (f === nearBottom ? f : nearBottom));
+    if (virtualRef.current) setVScroll(el.scrollTop);
+  }, []);
 
   useEffect(() => {
     const t = setTimeout(() => atkk.saveConfig(config).catch(() => {}), 350);
@@ -409,6 +494,7 @@ export default function App() {
       return;
     }
     setLines([]); setHistory([]); setStats(EMPTY_STATS); setFilter('all'); setLogPath('');
+    setFollow(true); setVScroll(0);
     try {
       const res = await atkk.start(config);
       if (res && !res.ok && res.error) {
@@ -513,8 +599,22 @@ export default function App() {
     return lines.filter((l) => l.level === 'error' || l.level === 'latelate');
   }, [lines, filter]);
 
-  const MAX_ROWS = 500;
-  const shownLines = useMemo(() => (visibleLines.length > MAX_ROWS ? visibleLines.slice(-MAX_ROWS) : visibleLines), [visibleLines]);
+  /* 行数上限按窗口高度算：大屏能多显示，小屏不白堆 DOM */
+  const MAX_ROWS = useMemo(() => Math.max(260, Math.min(4000, Math.round((window.innerHeight - 340) / 21))), []);
+  const shownLines = useMemo(() => (visibleLines.length > MAX_ROWS ? visibleLines.slice(-MAX_ROWS) : visibleLines), [visibleLines, MAX_ROWS]);
+
+  /* 虚拟滚动：超过 140 行只渲染视口内的行（固定 21px 行高） */
+  const ROW_H = 21;
+  const virtual = shownLines.length > 140;
+  virtualRef.current = virtual;
+  const winStart = virtual ? Math.max(0, Math.floor(vScroll / ROW_H) - 10) : 0;
+  const winEnd = virtual
+    ? Math.min(shownLines.length, Math.ceil((vScroll + Math.max(vHeight, 240)) / ROW_H) + 10)
+    : shownLines.length;
+  const windowLines = useMemo(
+    () => (virtual ? shownLines.slice(winStart, winEnd) : shownLines),
+    [virtual, shownLines, winStart, winEnd],
+  );
 
   const exportText = useCallback(() => lines.map((l) => l.line).join('\r\n'), [lines]);
   const copyText = async (text: string, tip = '已复制') => {
@@ -579,7 +679,8 @@ export default function App() {
   const lineColor = (l: LineItem) => {
     switch (l.level) {
       case 'header': return 'text-sky-700';
-      case 'summary': return 'text-amber-600 font-semibold';
+      /* 摘要原来是 amber，与「超时」撞色；改成中性深色，告警色只留给异常 */
+      case 'summary': return 'text-slate-700 font-semibold';
       case 'timeout': return 'text-amber-600';
       case 'error':
         switch (l.category) {
@@ -672,15 +773,15 @@ export default function App() {
               </button>
             ))}
           </div>
-          <button className="win-btn" onClick={() => setIpLookup({ open: true, ip: config.host.trim() })} title="IP 归属地查询 (Ctrl+I)">
+          <button className="win-btn" aria-label="IP 归属地查询" onClick={() => setIpLookup({ open: true, ip: config.host.trim() })} title="IP 归属地查询 (Ctrl+I)">
             <Globe2 size={16} />
           </button>
-          <button className="win-btn" onClick={() => { const next = !miniOn; setMiniOn(next); atkk.miniToggle(next); }} title={miniOn ? '关闭迷你面板' : '迷你面板（置顶小窗）'}>
+          <button className="win-btn" aria-label={miniOn ? '关闭迷你面板' : '打开迷你面板'} onClick={() => { const next = !miniOn; setMiniOn(next); atkk.miniToggle(next); }} title={miniOn ? '关闭迷你面板' : '迷你面板（置顶小窗）'}>
             <Monitor size={16} className={miniOn ? 'text-blue-500' : ''} />
           </button>
           {/* 选项菜单：静态绝对定位浮层（HeroUI Dropdown 的 popover 在 WebView2 下会闪一帧） */}
           <div className="menu-anchor">
-            <button className="win-btn" title="选项" onClick={() => setMenuOpen((v) => !v)}><SlidersHorizontal size={16} /></button>
+            <button className="win-btn" aria-label="选项菜单" aria-expanded={menuOpen} title="选项" onClick={() => setMenuOpen((v) => !v)}><SlidersHorizontal size={16} /></button>
             {menuOpen && (
               <>
                 <div className="menu-scrim" onClick={() => setMenuOpen(false)} />
@@ -691,7 +792,10 @@ export default function App() {
                     ['ipLookup', <Globe2 size={15} className="text-sky-500" />, 'IP 归属地查询(I)...', () => setIpLookup({ open: true, ip: '' })],
                     ['testAlert', <AlertTriangle size={15} className="text-amber-500" />, '测试阈值通知', () => atkk.testAlert()],
                     ['log', <FileText size={15} className="text-blue-500" />, 'Ping 日志(L)...', () => setModal('pingLog')],
+                    ['preset', <Bookmark size={15} className="text-blue-500" />, '参数预设...', () => setModal('preset')],
                     ['default', <RotateCcw size={15} className="text-indigo-500" />, '默认设置(D)', handleReset],
+                    ['theme', resolvedTheme === 'dark' ? <Moon size={15} className="text-indigo-400" /> : <Sun size={15} className="text-amber-500" />,
+                      `主题：${themeMode === 'auto' ? '跟随系统' : themeMode === 'light' ? '浅色' : '深色'}`, cycleTheme],
                     ['notice', <Info size={15} className="text-amber-500" />, '注意消息(M)', () => setModal('notice')],
                     ['about', <Sparkles size={15} className="text-sky-500" />, '关于(A)...', () => setModal('about')],
                   ] as const).map(([key, icon, label, run]) => (
@@ -706,18 +810,18 @@ export default function App() {
             )}
           </div>
         
-          <button className="win-btn" onClick={() => atkk.minimize()} title="最小化"><Minus size={16} /></button>
-          <button className="win-btn" onClick={() => { atkk.toggleMaximize(); setMaximized((v) => !v); }} title={maximized ? '还原' : '最大化'}>
+          <button className="win-btn" aria-label="最小化" onClick={() => atkk.minimize()} title="最小化"><Minus size={16} /></button>
+          <button className="win-btn" aria-label={maximized ? '还原窗口' : '最大化'} onClick={() => { atkk.toggleMaximize(); setMaximized((v) => !v); }} title={maximized ? '还原' : '最大化'}>
             {maximized ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
           </button>
-          <button className="win-btn close" onClick={() => atkk.close()} title="退出"><X size={17} /></button>
+          <button className="win-btn close" aria-label="退出程序" onClick={() => atkk.close()} title="退出"><X size={17} /></button>
         </div>
       </div>
 
       {/* ============ Workspace (横版：左配置 / 右统计+输出) ============ */}
       {mode === 'icmp' ? (
       <div className="workspace">
-        <aside className="workspace-side">
+        <aside className="workspace-side" style={{ width: side.width }}>
           {/* --- Target + Start --- */}
           <motion.div variants={fadeUp} initial="hidden" animate="show" custom={0} className="glass-card hero-card rounded-2xl px-3 py-2.5">
             <div className="flex items-start gap-2">
@@ -786,6 +890,27 @@ export default function App() {
           <Section title="探测参数" icon={<SlidersHorizontal size={13} />} open={config.ui.paramsOpen}
             onToggle={() => patchNested('ui', { paramsOpen: !config.ui.paramsOpen })} custom={1}>
             <div className="flex flex-col gap-1.5">
+              <div className="flex items-center gap-1.5">
+                <span className="shrink-0 text-[12px] text-slate-500">预设</span>
+                <select
+                  aria-label="参数预设"
+                  value={presetSel}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setPresetSel(v);
+                    const p = presets.find((x) => x.name === v);
+                    if (p) applyPreset(p);
+                  }}
+                  className="h-7 min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-1.5 text-[12px] text-slate-700 outline-none focus:border-blue-500">
+                  <option value="">未选择（当前参数）</option>
+                  {presets.map((p) => <option key={p.id} value={p.name}>{p.name}</option>)}
+                </select>
+                <button type="button" title="把当前探测参数存成预设" aria-label="保存为预设"
+                  onClick={() => { setPresetName(config.host.trim()); setModal('preset'); }}
+                  className="shrink-0 rounded-lg border border-blue-200 bg-blue-50 px-1.5 py-[3px] text-[11px] font-medium text-blue-600 hover:bg-blue-100">
+                  <Bookmark size={11} className="mr-0.5 inline" />保存
+                </button>
+              </div>
               <div className="flex items-center gap-2">
                 <span className="w-[30px] shrink-0 text-[12px] text-slate-500">间隔</span>
                 <TinyNum value={config.interval} onChange={(v) => patch({ interval: v })} min={1} max={60000} disabled={config.ignoreInterval} w="w-[76px]" suffix="ms" />
@@ -869,6 +994,7 @@ export default function App() {
             </div>
           </Section>
         </aside>
+        <PaneGrip onDown={side.onDown} onReset={side.reset} />
 
         <main className="workspace-main">
           {/* --- Statistics --- */}
@@ -935,26 +1061,34 @@ export default function App() {
                 <span className="font-mono text-[10.5px] text-slate-400">{shownLines.length}{visibleLines.length > shownLines.length ? ` / 共 ${visibleLines.length}` : ''} 条</span>
               </div>
               <div className="flex items-center gap-0.5">
-                <Tooltip content="复制全部" placement="top"><Button isIconOnly size="sm" variant="light" className="h-7 w-7 min-w-7 text-slate-400 hover:text-blue-600" onPress={() => copyText(exportText(), '已复制输出')}><Copy size={14} /></Button></Tooltip>
-                <Tooltip content="另存 TXT" placement="top"><Button isIconOnly size="sm" variant="light" className="h-7 w-7 min-w-7 text-slate-400 hover:text-blue-600" onPress={saveTxt}><Download size={14} /></Button></Tooltip>
-                <Tooltip content="导出 CSV" placement="top"><Button isIconOnly size="sm" variant="light" className="h-7 w-7 min-w-7 text-slate-400 hover:text-emerald-600" onPress={saveCsv}><FileSpreadsheet size={14} /></Button></Tooltip>
-                <Tooltip content="清空" placement="top"><Button isIconOnly size="sm" variant="light" className="h-7 w-7 min-w-7 text-slate-400 hover:text-rose-500" onPress={() => { setLines([]); setHistory([]); }}><Trash2 size={14} /></Button></Tooltip>
+                <Tooltip content={follow ? '结果区跟随最新（点击暂停）' : '已暂停滚动（点击恢复）'} placement="top">
+                  <Button isIconOnly size="sm" variant="light" aria-label={follow ? '暂停跟随最新' : '恢复跟随最新'}
+                    className={`h-7 w-7 min-w-7 hover:bg-slate-100 ${follow ? 'text-blue-600' : 'text-slate-400 hover:text-slate-600'}`}
+                    onPress={() => setFollow((f) => !f)}><ArrowDownToLine size={14} /></Button>
+                </Tooltip>
+                <Tooltip content="复制全部" placement="top"><Button isIconOnly size="sm" variant="light" aria-label="复制全部结果" className="h-7 w-7 min-w-7 text-slate-400 hover:bg-slate-100 hover:text-blue-600" onPress={() => copyText(exportText(), '已复制输出')}><Copy size={14} /></Button></Tooltip>
+                <Tooltip content="另存 TXT" placement="top"><Button isIconOnly size="sm" variant="light" aria-label="另存为 TXT" className="h-7 w-7 min-w-7 text-slate-400 hover:bg-slate-100 hover:text-blue-600" onPress={saveTxt}><Download size={14} /></Button></Tooltip>
+                <Tooltip content="导出 CSV" placement="top"><Button isIconOnly size="sm" variant="light" aria-label="导出 CSV" className="h-7 w-7 min-w-7 text-slate-400 hover:bg-slate-100 hover:text-emerald-600" onPress={saveCsv}><FileSpreadsheet size={14} /></Button></Tooltip>
+                <Tooltip content="清空" placement="top"><Button isIconOnly size="sm" variant="light" aria-label="清空结果" className="h-7 w-7 min-w-7 text-slate-400 hover:bg-slate-100 hover:text-rose-500" onPress={() => { setLines([]); setHistory([]); }}><Trash2 size={14} /></Button></Tooltip>
               </div>
             </div>
-            <div ref={consoleRef} className="console-scroll min-h-0 flex-1" onContextMenu={(e) => openCtx(e)}>
-              <div className="px-3 pb-3 pt-2 font-mono text-[12px] leading-[1.7]">
-                <AnimatePresence initial={false}>
-                  {shownLines.length === 0 ? (
-                    <motion.div key="empty" initial={{ opacity: 0 }} animate={{ opacity: 1 }}
-                      className="flex h-[110px] flex-col items-center justify-center gap-1.5 text-slate-400">
-                      <Radar size={20} className="opacity-50" />
-                      <span className="text-[11.5px]">输入目标主机并点击「开始」启动 ICMP 丢包探测</span>
-                    </motion.div>
-                  ) : shownLines.map((l) => (
-                    <LogRow key={l.id} l={l} tone={lineColor(l)} onCtx={rowCtx} />
-                  ))}
-                </AnimatePresence>
-              </div>
+            <div ref={consoleRef} onScroll={onLogScroll} className="console-scroll min-h-0 flex-1" onContextMenu={(e) => openCtx(e)}>
+              {shownLines.length === 0 ? (
+                <div className="flex h-[110px] flex-col items-center justify-center gap-1.5 text-slate-400">
+                  <Radar size={20} className="opacity-50" />
+                  <span className="text-[11.5px]">输入目标主机并点击「开始」启动 ICMP 丢包探测</span>
+                </div>
+              ) : (
+                <div
+                  className="px-3 pb-3 pt-2 font-mono text-[12px] leading-[21px]"
+                  style={virtual ? { height: shownLines.length * ROW_H, position: 'relative' } : undefined}>
+                  <div style={virtual ? { transform: `translateY(${winStart * ROW_H}px)` } : undefined}>
+                    {windowLines.map((l) => (
+                      <LogRow key={l.id} l={l} tone={lineColor(l)} onCtx={rowCtx} dense={virtual} />
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
             <div className="flex items-center justify-between gap-2 border-t border-slate-100 bg-blue-50/40 px-3 py-1">
               <span className="truncate font-mono text-[10px] text-blue-600/80">{logPath ? `日志：${logPath}` : '右键结果可复制单条 / 统计摘要'}</span>
@@ -1123,6 +1257,39 @@ export default function App() {
         </div>
       </StaticModal>
 
+      {/* ============ 参数预设 ============ */}
+      <StaticModal open={modal === 'preset'} onClose={() => setModal(null)} width={460}
+        title="参数预设"
+        icon={<span className="flex h-7 w-7 items-center justify-center rounded-lg bg-blue-50"><Bookmark size={14} className="text-blue-600" /></span>}
+        footer={<>
+          <button className="h-8 rounded-lg px-4 text-[13px] text-slate-500 hover:bg-slate-100" onClick={() => setModal(null)}>取消</button>
+          <button className="h-8 rounded-lg bg-blue-600 px-5 text-[13px] font-semibold text-white hover:bg-blue-700" onClick={commitPreset}>保存预设</button>
+        </>}>
+        <div className="text-[12.5px] leading-relaxed text-slate-600">
+          把当前「间隔 / 次数 / TTL / 数据量 / 不分割数据包 / 停止条件 / 源网卡」存成一条预设，下次在左栏「预设」下拉里一键套用。
+        </div>
+        <div className="mt-2 flex items-center gap-2">
+          <span className="shrink-0 text-[12.5px] text-slate-500">名称</span>
+          <Input size="sm" value={presetName} onValueChange={setPresetName} placeholder="例如 内网网关 1s×100"
+            classNames={{ inputWrapper: 'h-8 min-h-8 rounded-lg border border-slate-200 bg-white !px-2 shadow-none', input: '!text-[12.5px] text-slate-800' }} />
+        </div>
+        {presets.length > 0 && (
+          <div className="mt-2 rounded-lg border border-slate-200 bg-slate-50/70 p-2">
+            <div className="mb-1 text-[11.5px] font-semibold text-slate-500">已有预设（{presets.length}）</div>
+            <div className="max-h-[190px] space-y-1 overflow-y-auto">
+              {presets.map((p) => (
+                <div key={p.id} className="flex items-center gap-2 rounded-md bg-white px-2 py-1">
+                  <button className="min-w-0 flex-1 truncate text-left text-[12px] text-slate-700 hover:text-blue-600"
+                    title="点击套用该预设" onClick={() => { applyPreset(p); setModal(null); }}>{p.name}</button>
+                  <button className="shrink-0 text-slate-400 hover:text-rose-600" title="删除该预设" aria-label={`删除预设 ${p.name}`}
+                    onClick={() => savePresets(presets.filter((x) => x.id !== p.id))}><Trash2 size={12} /></button>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </StaticModal>
+
       {/* ============ About ============ */}
       {/* 关于：不用 HeroUI Modal（它的 presence/measure 在 WebView2 下会闪一帧），
           直接静态遮罩 + 固定宽度卡片，打开即成型，零动画零重绘。 */}
@@ -1131,7 +1298,7 @@ export default function App() {
           <div className="about-card" onClick={(e) => e.stopPropagation()}>
             <div className="mb-1 flex items-center gap-2 text-[14.5px] font-bold text-slate-900">
               <Sparkles size={15} className="text-blue-500" /> 关于 ATKKPING
-              <button className="ml-auto rounded-md px-1.5 text-[15px] leading-none text-slate-400 hover:text-slate-600" onClick={() => setModal(null)}>×</button>
+              <button className="ml-auto rounded-md px-1.5 text-[15px] leading-none text-slate-400 hover:text-slate-600" aria-label="关闭关于" onClick={() => setModal(null)}>×</button>
             </div>
             <div className="flex items-center gap-2.5">
               <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-gradient-to-br from-sky-500 to-indigo-600"><Radar size={22} className="text-white" /></div>
@@ -1143,6 +1310,7 @@ export default function App() {
             <div className="my-2 h-px bg-slate-100" />
             <div className="space-y-1.5 text-[12.5px] leading-relaxed text-slate-600">
               <p className="text-slate-700">本软件基于 <span className="font-semibold text-slate-900">ATKKPING</span> 修改：保留其 ICMP 探测思路与界面信息布局，界面用 React + HeroUI 重做，宿主改为 C# WinForms + WebView2，并新增 TCP / HTTP(S) / Tracert / 网段 / 多目标等模式。</p>
+              <p>v1.4.5 · 界面整理：表头吸顶与横向滚动 / 键盘焦点环 / 左栏可拖拽 / 深色主题 / 参数预设 / 结果区暂停跟随与虚拟滚动 / 表格排序与列显隐 / 三档字号</p>
               <p>v1.4.4 · HTTPS 证书真实校验（可忽略）并显示到期天数 / 网段自定义扫描范围与并发 / 静默失败留痕 host.log</p>
               <p className="text-slate-500">原版 Copyright (C) 2000 by Tomoyoshi Tsuchiya · Allied Telesis, K.K. Systems Engineerings</p>
               <p className="text-[11.5px] text-slate-400">开源地址：github.com/dekaron9989-code/AtkkPing-HeroUI</p>

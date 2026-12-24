@@ -1,12 +1,28 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Input, addToast } from '@heroui/react';
-import { Activity, Download, Layers, Play, Square, Trash2, WifiOff } from 'lucide-react';
+import { Activity, Download, Layers, Play, RotateCcw, SlidersHorizontal, Square, Trash2, WifiOff } from 'lucide-react';
 import { atkk } from './bridge';
 import { Timeline, type TimelinePoint } from './Timeline';
+import { PaneGrip, useSideWidth, useSort, SortTh, sortList, useColumns } from './pane';
 
 const cardCls = 'glass-card rounded-2xl';
 const inputCls = { inputWrapper: 'h-8 min-h-8 rounded-lg border border-slate-200 bg-white shadow-none data-[hover=true]:border-blue-300 group-data-[focus=true]:border-blue-500', input: 'font-mono !text-[12.5px] !text-slate-800' };
 const STORE = 'atkk_multi_targets_v1';
+
+/* 多目标表的列定义：host 固定显示，其余可开关（记忆在 localStorage） */
+const COL_DEF: { k: string; label: string }[] = [
+  { k: 'address', label: '地址' },
+  { k: 'round', label: '轮次' },
+  { k: 'rtt', label: '最新' },
+  { k: 'avg', label: '平均' },
+  { k: 'min', label: '最小' },
+  { k: 'max', label: '最大' },
+  { k: 'loss', label: '丢包' },
+  { k: 'sent', label: '发送' },
+  { k: 'recv', label: '接收' },
+  { k: 'series', label: '走势' },
+];
+const ALL_COLS = ['host', ...COL_DEF.map((c) => c.k)];
 
 type Row = {
   host: string; address: string; round: number; ok: boolean; rtt: number | null;
@@ -39,6 +55,10 @@ export function MultiPanel() {
   const [alertRtt, setAlertRtt] = useState(300);
   const [ptrs, setPtrs] = useState<Record<string, string>>({});
   const ptrAsked = useRef<Set<string>>(new Set());
+  const [colsOpen, setColsOpen] = useState(false);
+  const side = useSideWidth('multi', 248);
+  const { sort, toggle } = useSort('multi', { key: 'loss', dir: -1 });
+  const cols = useColumns('multi', ALL_COLS);
 
   const targets = useMemo(() => Array.from(new Set(
     text.split(/[\n,;、\s]+/).map((s) => s.trim()).filter(Boolean)
@@ -90,6 +110,7 @@ export function MultiPanel() {
   const stop = async () => { await atkk.stop(); setRunning(false); };
 
   const list = useMemo(() => Object.values(rows), [rows]);
+  const sorted = useMemo(() => sortList(list, sort, (r, k) => (r as any)[k]), [list, sort]);
   const summary = useMemo(() => {
     if (!list.length) return null;
     const loss = list.reduce((s, r) => s + r.loss, 0) / list.length;
@@ -108,7 +129,7 @@ export function MultiPanel() {
 
   return (
     <div className="flex min-h-0 flex-1 gap-3">
-      <aside className="flex w-[248px] shrink-0 flex-col gap-3">
+      <aside className="flex shrink-0 flex-col gap-3" style={{ width: side.width }}>
         <div className={`${cardCls} flex flex-col gap-2.5 p-3`}>
           <div className="section-caption"><Layers size={13} /> 多目标并行</div>
           <div>
@@ -164,58 +185,92 @@ export function MultiPanel() {
         )}
       </aside>
 
+      <PaneGrip onDown={side.onDown} onReset={side.reset} />
+
       <main className="flex min-w-0 flex-1 flex-col gap-3">
         <div className={`${cardCls} flex min-h-0 flex-1 flex-col p-3`}>
-          <div className="mb-2 flex items-center justify-between gap-2">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <div className="section-caption"><Activity size={13} /> 各目标实时状态 <span className="font-normal text-slate-400">{list.length}/{targets.length}</span></div>
-            <div className="font-mono text-[11px] text-slate-500">
-              {running ? '监控中' : finished ? `已停止 · ${finished.rounds} 轮` : '待启动'}
+            <div className="flex items-center gap-2">
+              {/* 列显隐：复用标题栏菜单的静态浮层样式，打开即定型不闪 */}
+              <div className="menu-anchor">
+                <button type="button" aria-label="选择显示列" aria-expanded={colsOpen}
+                  onClick={() => setColsOpen((v) => !v)}
+                  className="rounded-md border border-slate-200 bg-white px-2 py-[3px] text-[11px] text-slate-600 hover:border-blue-300 hover:text-blue-600">
+                  <SlidersHorizontal size={11} className="mr-1 inline" />列
+                </button>
+                {colsOpen && (
+                  <>
+                    <div className="menu-scrim" onClick={() => setColsOpen(false)} />
+                    <div className="menu-pop" style={{ minWidth: 172 }}>
+                      <div className="px-2 py-1 text-[11px] font-semibold text-slate-500">显示列（点表头可排序）</div>
+                      {COL_DEF.map((c) => (
+                        <button key={c.k} type="button" className="menu-item" role="menuitemcheckbox" aria-checked={cols.has(c.k)}
+                          onClick={() => cols.toggle(c.k)}>
+                          <span className={`flex h-3.5 w-3.5 items-center justify-center rounded border text-[9px] leading-none ${cols.has(c.k) ? 'border-blue-500 bg-blue-500 text-white' : 'border-slate-300 text-transparent'}`}>✓</span>
+                          <span className="text-[12px] text-slate-700">{c.label}</span>
+                        </button>
+                      ))}
+                      <div className="my-1 h-px bg-slate-100" />
+                      <button type="button" className="menu-item" onClick={() => { cols.reset(); setColsOpen(false); }}>
+                        <RotateCcw size={12} className="text-slate-400" />
+                        <span className="text-[12px] text-slate-500">恢复默认列</span>
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+              <div className="font-mono text-[11px] text-slate-500">
+                {running ? '监控中' : finished ? `已停止 · ${finished.rounds} 轮` : '待启动'}
+              </div>
             </div>
           </div>
-          <div className="console-scroll min-h-0 flex-1">
+          <div className="tbl-scroll min-h-0 flex-1">
             {list.length === 0 ? (
               <div className="flex h-[280px] flex-col items-center justify-center gap-2 text-slate-400">
                 <Layers size={22} className="opacity-50" />
                 <span className="text-[12.5px]">左侧填入多个目标后点击「开始」，所有目标并行探测</span>
               </div>
             ) : (
-              <table className="w-full border-separate border-spacing-y-1 text-left text-[12px]">
+              <table className="tbl-sticky w-full border-separate border-spacing-y-1 text-left text-[12px]" style={{ minWidth: 880 }}>
                 <thead className="text-[10.5px] uppercase tracking-wide text-slate-400">
                   <tr>
-                    <th className="w-[190px] pl-2">目标</th>
-                    <th className="w-[124px]">地址</th>
-                    <th className="w-14 text-right">轮次</th>
-                    <th className="w-16 text-right">最新</th>
-                    <th className="w-16 text-right">平均</th>
-                    <th className="w-16 text-right">最小</th>
-                    <th className="w-16 text-right">最大</th>
-                    <th className="w-[92px] text-right">丢包</th>
-                    <th className="w-12 text-right">发送</th>
-                    <th className="w-12 text-right">接收</th>
-                    <th className="w-[84px] pr-2 text-right">走势</th>
+                    <SortTh k="host" sort={sort} onToggle={toggle} className="w-[190px] pl-2">目标</SortTh>
+                    {cols.has('address') && <SortTh k="address" sort={sort} onToggle={toggle} className="w-[124px]">地址</SortTh>}
+                    {cols.has('round') && <SortTh k="round" sort={sort} onToggle={toggle} className="w-14 text-right">轮次</SortTh>}
+                    {cols.has('rtt') && <SortTh k="rtt" sort={sort} onToggle={toggle} className="w-16 text-right">最新</SortTh>}
+                    {cols.has('avg') && <SortTh k="avg" sort={sort} onToggle={toggle} className="w-16 text-right">平均</SortTh>}
+                    {cols.has('min') && <SortTh k="min" sort={sort} onToggle={toggle} className="w-16 text-right">最小</SortTh>}
+                    {cols.has('max') && <SortTh k="max" sort={sort} onToggle={toggle} className="w-16 text-right">最大</SortTh>}
+                    {cols.has('loss') && <SortTh k="loss" sort={sort} onToggle={toggle} className="w-[92px] text-right">丢包</SortTh>}
+                    {cols.has('sent') && <SortTh k="sent" sort={sort} onToggle={toggle} className="w-12 text-right">发送</SortTh>}
+                    {cols.has('recv') && <SortTh k="recv" sort={sort} onToggle={toggle} className="w-12 text-right">接收</SortTh>}
+                    {cols.has('series') && <th className="w-[84px] pr-2 text-right">走势</th>}
                   </tr>
                 </thead>
                 <tbody>
-                  {list.map((r) => (
+                  {sorted.map((r) => (
                     <tr key={r.host} className="bg-slate-50/70">
                       <td className="rounded-l-lg py-1.5 pl-2 font-mono text-[12px] text-slate-700">
                         <span className={`mr-1.5 inline-block h-2 w-2 rounded-full ${r.ok ? 'bg-emerald-500' : 'bg-rose-500'}`} />
                         {r.host}
                       </td>
-                      <td className="font-mono text-[11.5px] text-slate-500">{r.address || '--'}</td>
-                      <td className="text-right font-mono text-slate-500">{r.round}</td>
-                      <td className="text-right font-mono text-slate-700">{r.rtt !== null ? `${r.rtt}ms` : '*'}</td>
-                      <td className="text-right font-mono text-slate-600">{r.avg !== null ? `${Number(r.avg).toFixed(1)}ms` : '--'}</td>
-                      <td className="text-right font-mono text-emerald-600">{r.min !== null ? `${r.min}ms` : '--'}</td>
-                      <td className="text-right font-mono text-amber-600">{r.max !== null ? `${r.max}ms` : '--'}</td>
-                      <td className={`text-right font-mono ${r.loss > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>{r.loss.toFixed(1)}%</td>
-                      <td className="text-right font-mono text-slate-500">{r.sent}</td>
-                      <td className={`text-right font-mono ${r.recv > 0 ? 'text-emerald-600' : 'text-slate-400'}`}>{r.recv}</td>
-                      <td className="rounded-r-lg pr-2">
-                        <div className="h-6 w-[80px]">
-                          <Timeline points={r.series} height={24} strokeWidth={0.8} showLoss={false} opaque />
-                        </div>
-                      </td>
+                      {cols.has('address') && <td className="font-mono text-[11.5px] text-slate-500">{r.address || '--'}</td>}
+                      {cols.has('round') && <td className="text-right font-mono text-slate-500">{r.round}</td>}
+                      {cols.has('rtt') && <td className="text-right font-mono text-slate-700">{r.rtt !== null ? `${r.rtt}ms` : '*'}</td>}
+                      {cols.has('avg') && <td className="text-right font-mono text-slate-600">{r.avg !== null ? `${Number(r.avg).toFixed(1)}ms` : '--'}</td>}
+                      {cols.has('min') && <td className="text-right font-mono text-emerald-600">{r.min !== null ? `${r.min}ms` : '--'}</td>}
+                      {cols.has('max') && <td className="text-right font-mono text-amber-600">{r.max !== null ? `${r.max}ms` : '--'}</td>}
+                      {cols.has('loss') && <td className={`text-right font-mono ${r.loss > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>{r.loss.toFixed(1)}%</td>}
+                      {cols.has('sent') && <td className="text-right font-mono text-slate-500">{r.sent}</td>}
+                      {cols.has('recv') && <td className={`text-right font-mono ${r.recv > 0 ? 'text-emerald-600' : 'text-slate-400'}`}>{r.recv}</td>}
+                      {cols.has('series') && (
+                        <td className="rounded-r-lg pr-2">
+                          <div className="h-6 w-[80px]">
+                            <Timeline points={r.series} height={24} strokeWidth={0.8} showLoss={false} opaque />
+                          </div>
+                        </td>
+                      )}
                     </tr>
                   ))}
                 </tbody>
