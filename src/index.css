@@ -368,7 +368,7 @@ html, body, #root {
   will-change: auto;
 }
 .about-card {
-  width: 420px;
+  width: 468px;
   max-width: 92vw;
   max-height: 88vh;
   overflow: auto;

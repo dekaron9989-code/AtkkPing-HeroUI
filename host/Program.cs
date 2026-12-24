@@ -195,7 +195,7 @@ namespace AtkkPingHeroUI
             catch { return fallback; }
         }
 
-        public string Version() { return "1.4.2"; }
+        public string Version() { return "1.4.3"; }
         /* ---------------- PTR 反查（带缓存 + 400ms 超时，逐跳不卡主线） ---------------- */
         private string PtrOf(string ip)
         {

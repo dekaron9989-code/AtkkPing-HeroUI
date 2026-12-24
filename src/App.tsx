@@ -1127,9 +1127,10 @@ export default function App() {
             </div>
             <div className="my-2 h-px bg-slate-100" />
             <div className="space-y-1.5 text-[12.5px] leading-relaxed text-slate-600">
-              <p>v1.4.2 · TCP 端口范围扫描 + 开放端口服务方块图 / 快速并发探测 / IP 归属地查询 / 全站无动画</p>
-              <p>Copyright (C) 2000 by Tomoyoshi Tsuchiya<br />Allied Telesis, K.K. Systems Engineerings</p>
-              <p>汉化：偃月青龙　Windows2000b@163.com</p>
+              <p className="text-slate-700">本软件基于 <span className="font-semibold text-slate-900">ATKKPING</span> 修改：保留其 ICMP 探测思路与界面信息布局，界面用 React + HeroUI 重做，宿主改为 C# WinForms + WebView2，并新增 TCP / HTTP(S) / Tracert / 网段 / 多目标等模式。</p>
+              <p>v1.4.3 · TCP 端口范围扫描 + 开放端口服务方块图 / 快速并发探测 / IP 归属地查询 / 全站无动画</p>
+              <p className="text-slate-500">原版 Copyright (C) 2000 by Tomoyoshi Tsuchiya · Allied Telesis, K.K. Systems Engineerings</p>
+              <p className="text-[11.5px] text-slate-400">开源地址：github.com/dekaron9989-code/AtkkPing-HeroUI</p>
             </div>
             <div className="mt-3 flex justify-end">
               <button className="h-8 rounded-lg bg-blue-600 px-5 text-[13px] font-semibold text-white hover:bg-blue-700" onClick={() => setModal(null)}>确定</button>
