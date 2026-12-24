@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -154,11 +154,11 @@ namespace AtkkPingHeroUI
                     if (parsed != null) return parsed;
                 }
             }
-            catch { }
+            catch (Exception ex) { Note("ReadSettingsFile", ex); }
             return new Dictionary<string, object>();
         }
 
-        public static void WriteSettingsFile(Dictionary<string, object> root)
+        public static bool WriteSettingsFile(Dictionary<string, object> root)
         {
             try
             {
@@ -166,8 +166,13 @@ namespace AtkkPingHeroUI
                 var dir = Path.GetDirectoryName(path);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
                 File.WriteAllText(path, new JavaScriptSerializer().Serialize(root), new UTF8Encoding(false));
+                return true;
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Note("WriteSettingsFile", ex);
+                return false;
+            }
         }
 
         public static string RuntimeDir()
@@ -195,7 +200,47 @@ namespace AtkkPingHeroUI
             catch { return fallback; }
         }
 
-        public string Version() { return "1.4.3"; }
+        /* 诊断日志：以前 40+ 处 catch 是空吞，写日志/存设置/存会话失败都无声无息，
+           用户只看到"点了没反应"，我们也拿不到现场。现在统一落到 host.log（超过 512KB 轮转一次）。 */
+        public static string HostLogFile()
+        {
+            try
+            {
+                string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AtkkPingHeroUI");
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                return Path.Combine(dir, "host.log");
+            }
+            catch { return null; }
+        }
+
+        public static void Note(string what, Exception ex)
+        {
+            Note(what, ex == null ? "" : ex.GetType().Name + ": " + ex.Message + (ex.StackTrace == null ? "" : " | " + ex.StackTrace.Split('\n')[0]));
+        }
+
+        public static void Note(string what, string detail)
+        {
+            try
+            {
+                string path = HostLogFile();
+                if (path == null) return;
+                try
+                {
+                    var fi = new FileInfo(path);
+                    if (fi.Exists && fi.Length > 512 * 1024)
+                    {
+                        string old = path + ".1";
+                        try { if (File.Exists(old)) File.Delete(old); } catch { }
+                        try { File.Move(path, old); } catch { }
+                    }
+                }
+                catch { }
+                File.AppendAllText(path, string.Format("{0} [{1}] {2}\r\n", DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff"), what, detail), new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        public string Version() { return "1.4.4"; }
         /* ---------------- PTR 反查（带缓存 + 400ms 超时，逐跳不卡主线） ---------------- */
         private string PtrOf(string ip)
         {
@@ -730,9 +775,14 @@ namespace AtkkPingHeroUI
                 root.TryGetValue("window", out win);
                 var merged = new Dictionary<string, object>(incoming);
                 if (win != null) merged["window"] = win;
-                WriteSettingsFile(merged);
+                if (!WriteSettingsFile(merged))
+                    Emit("warn", new Dictionary<string, object> { { "title", "设置未能保存" }, { "message", "写入 " + SettingsFile() + " 失败，详细原因见 host.log" } });
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Note("SaveConfig", ex);
+                Emit("warn", new Dictionary<string, object> { { "title", "设置未能保存" }, { "message", ex.Message } });
+            }
         }
 
         /* ---------------- 导出 ---------------- */
@@ -896,9 +946,22 @@ namespace AtkkPingHeroUI
            前端各面板只认自己模式的输出，切标签页时不会再串到别的面板。 */
         private string currentMode = "icmp";
 
+        /* --cli 无界面跑探测时把 line 事件打到控制台。GUI 与 CLI 复用同一套 RunHttp，
+           证书校验/协议协商的行为完全一致，不会出现“命令行能过、界面不能过”。 */
+        private static bool CliEcho = false;
+
         private void Emit(string type, object payload)
         {
-            if (form == null || form.IsDisposed) return;
+            if (form == null || form.IsDisposed)
+            {
+                if (CliEcho && type == "line")
+                {
+                    var p2 = payload as Dictionary<string, object>;
+                    object ln;
+                    if (p2 != null && p2.TryGetValue("line", out ln)) Console.WriteLine(Convert.ToString(ln));
+                }
+                return;
+            }
             var dict = new Dictionary<string, object> { { "type", type } };
             if (type == "line" || type == "stats" || type == "status") dict["mode"] = currentMode;
             var d = payload as IDictionary<string, object>;
@@ -1346,6 +1409,70 @@ namespace AtkkPingHeroUI
             }
         }
 
+        /* --cli 的 HTTP(S) 模式：复用与 GUI 完全相同的实现，只把输出改到控制台 */
+        public void RunHttpHeadless(Dictionary<string, object> cfg)
+        {
+            currentMode = GetStr(cfg, "mode", "https");
+            CliEcho = true;
+            try { RunHttp(cfg); }
+            finally { CliEcho = false; }
+        }
+
+        /* 显式声明 TLS 协议集合：只写 AuthenticateAsClientAsync(host) 时，协商结果取决于运行时默认值，
+           同一目标在两台机器上可能一成一败。这里声明 TLS1.0~1.3；系统不支持 TLS1.3 时不带它，
+           免得老系统直接抛 NotSupported。 */
+        private static System.Security.Authentication.SslProtocols TlsProtocols()
+        {
+            var p = System.Security.Authentication.SslProtocols.Tls
+                  | System.Security.Authentication.SslProtocols.Tls11
+                  | System.Security.Authentication.SslProtocols.Tls12;
+            try
+            {
+                var v = Environment.OSVersion.Version;
+                if (v.Major >= 10 && v.Build >= 17763) p |= (System.Security.Authentication.SslProtocols)12288; /* Tls13 */
+            }
+            catch { }
+            return p;
+        }
+
+        private static string ProtoName(System.Security.Authentication.SslProtocols p)
+        {
+            switch ((int)p)
+            {
+                case 3072: return "TLS1.2";
+                case 768: return "TLS1.1";
+                case 192: return "TLS1.0";
+                case 12288: return "TLS1.3";
+                case 48: return "SSL3.0";
+                default: return p.ToString();
+            }
+        }
+
+        /* 证书颁发者取 CN，没有 CN 就用 O/OU，避免整条 DN 把结果行撑爆 */
+        private static string CertIssuerName(string dn)
+        {
+            if (string.IsNullOrEmpty(dn)) return "未知颁发者";
+            string best = "";
+            foreach (var raw in dn.Split(','))
+            {
+                var seg = raw.Trim();
+                if (seg.StartsWith("CN=", StringComparison.OrdinalIgnoreCase)) return seg.Substring(3).Trim('"', ' ');
+                if (best == "" && (seg.StartsWith("O=", StringComparison.OrdinalIgnoreCase) || seg.StartsWith("OU=", StringComparison.OrdinalIgnoreCase)))
+                    best = seg.Substring(2).Trim('"', ' ');
+            }
+            return best == "" ? dn : best;
+        }
+
+        private static string PolicyText(SslPolicyErrors errs)
+        {
+            if (errs == SslPolicyErrors.None) return "";
+            var list = new List<string>();
+            if ((errs & SslPolicyErrors.RemoteCertificateNotAvailable) != 0) list.Add("未提供证书");
+            if ((errs & SslPolicyErrors.RemoteCertificateNameMismatch) != 0) list.Add("域名不匹配");
+            if ((errs & SslPolicyErrors.RemoteCertificateChainErrors) != 0) list.Add("证书链不可信或已过期");
+            return string.Join("、", list.ToArray());
+        }
+
         private void RunHttp(Dictionary<string, object> cfg)
         {
             string scheme = GetStr(cfg, "mode", "http") == "https" ? "https" : "http";
@@ -1376,6 +1503,9 @@ namespace AtkkPingHeroUI
                     Socket sock = ConnectSocket(host, port, timeout, sourceIp, out ip, out tcpMs, out error, out kind);
             int tlsMs = 0, ttfbMs = 0, totalMs = tcpMs, code = 0;
             string statusText = "";
+            /* 证书与会话信息：不管是否放行证书错误，都把协商协议、颁发者、到期天数带到结果行，
+               巡检时能直接看出“证书 3 天后过期”这类隐患。 */
+            string tlsProto = "", certText = "", certPolicy = "", tlsErr = "";
                     if (sock == null)
                     {
                         bool connTimeout = kind == "timeout";
@@ -1393,17 +1523,45 @@ namespace AtkkPingHeroUI
                             stream = new NetworkStream(sock, true);
                             if (https)
                             {
-                                var ssl = new SslStream(stream, false, delegate(object sender, System.Security.Cryptography.X509Certificates.X509Certificate cert, System.Security.Cryptography.X509Certificates.X509Chain chain, SslPolicyErrors errs) { return true; });
+                                /* 默认严格校验证书：自签、过期、域名不匹配、链不完整都判失败；
+                                   只有用户显式勾选「忽略证书错误」才放行。原来是无条件 return true，
+                                   巡检时会给出「HTTPS 正常」的错误结论。 */
+                                bool ignoreCert = GetBool(cfg, "tlsInsecure", false);
+                                var ssl = new SslStream(stream, false, delegate(object sender, System.Security.Cryptography.X509Certificates.X509Certificate cert, System.Security.Cryptography.X509Certificates.X509Chain chain, SslPolicyErrors errs)
+                                {
+                                    certPolicy = PolicyText(errs);
+                                    try
+                                    {
+                                        var c2 = cert as System.Security.Cryptography.X509Certificates.X509Certificate2;
+                                        if (c2 != null)
+                                        {
+                                            int left = (int)Math.Floor((c2.NotAfter.ToUniversalTime() - DateTime.UtcNow).TotalDays);
+                                            certText = left < 0
+                                                ? string.Format("{0} · 已过期 {1} 天", CertIssuerName(c2.Issuer), -left)
+                                                : string.Format("{0} · 剩余 {1} 天", CertIssuerName(c2.Issuer), left);
+                                        }
+                                    }
+                                    catch { }
+                                    return ignoreCert || errs == SslPolicyErrors.None;
+                                });
                                 var swTls = Stopwatch.StartNew();
-                                var auth = ssl.AuthenticateAsClientAsync(host);
+                                /* 显式声明协议集合，避免不同机器的运行时默认协商出不同结果 */
+                                var auth = ssl.AuthenticateAsClientAsync(host, null, TlsProtocols(), false);
                                 bool tlsOk = false;
-                                try { tlsOk = auth.Wait(timeout); } catch { tlsOk = false; }
+                                try { tlsOk = auth.Wait(timeout); }
+                                catch (Exception ex) { tlsOk = false; if (ex.InnerException != null && tlsErr == "") tlsErr = ex.InnerException.Message; else if (tlsErr == "") tlsErr = ex.Message; }
                                 tlsMs = (int)swTls.ElapsedMilliseconds;
-                                if (!tlsOk || !ssl.IsAuthenticated) throw new Exception("TLS 握手失败");
+                                if (!tlsOk || !ssl.IsAuthenticated)
+                                {
+                                    if (!string.IsNullOrEmpty(certPolicy))
+                                        throw new Exception(string.Format("证书校验失败：{0}{1}", certPolicy, string.IsNullOrEmpty(certText) ? "" : "（" + certText + "）"));
+                                    throw new Exception("TLS 握手失败" + (string.IsNullOrEmpty(tlsErr) ? "" : "：" + tlsErr));
+                                }
+                                tlsProto = ProtoName(ssl.SslProtocol);
                                 stream = ssl;
                             }
                             string hostHeader = port == (https ? 443 : 80) ? host : host + ":" + port;
-                            string req = "GET " + path + " HTTP/1.1\r\nHost: " + hostHeader + "\r\nUser-Agent: AtkkPing-HeroUI/1.3.3\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+                            string req = "GET " + path + " HTTP/1.1\r\nHost: " + hostHeader + "\r\nUser-Agent: AtkkPing-HeroUI/1.4.4\r\nAccept: */*\r\nConnection: close\r\n\r\n";
                             byte[] reqBytes = Encoding.ASCII.GetBytes(req);
                             var swReq = Stopwatch.StartNew();
                             stream.Write(reqBytes, 0, reqBytes.Length);
@@ -1441,10 +1599,13 @@ namespace AtkkPingHeroUI
                             if (totalMs < min) min = totalMs;
                             if (totalMs > max) max = totalMs;
                             sum += totalMs;
-                            string line = string.Format("#{0} {1} {2}://{3}{4}{5} → {6} | TCP {7}ms{8} | TTFB {9}ms | 总计 {10}ms{11}",
+                            string certSuffix = "";
+                            if (https && certText != "")
+                                certSuffix = (certPolicy == "" ? " | 证书 " : " | 已忽略证书错误（" + certPolicy + "）· 证书 ") + certText;
+                            string line = string.Format("#{0} {1} {2}://{3}{4}{5} → {6} | TCP {7}ms{8} | TTFB {9}ms | 总计 {10}ms{11}{12}",
                                 seq, scheme.ToUpperInvariant(), scheme, host, (port == (https ? 443 : 80) ? "" : ":" + port), path, statusText, tcpMs,
-                                https ? string.Format(" | TLS {0}ms", tlsMs) : "", ttfbMs, totalMs,
-                                string.IsNullOrEmpty(sourceIp) ? "" : " | 源IP " + sourceIp);
+                                https ? string.Format(" | {0} {1}ms", string.IsNullOrEmpty(tlsProto) ? "TLS" : tlsProto, tlsMs) : "", ttfbMs, totalMs,
+                                string.IsNullOrEmpty(sourceIp) ? "" : " | 源IP " + sourceIp, certSuffix);
                             Emit("line", new Dictionary<string, object> { { "line", line }, { "level", "reply" }, { "category", "ok" }, { "seq", seq }, { "rtt", totalMs }, { "size", null }, { "tooLate", false } });
                             AddRecord(scheme, seq, host, ip, totalMs, 0, headBytes.Count, null, (uint)code, "ok", statusText);
                         }
@@ -1780,6 +1941,12 @@ namespace AtkkPingHeroUI
             string baseIp = GetStr(cfg, "base", "").Trim();
             int timeout = Math.Max(300, Math.Min(10000, GetInt(cfg, "timeout", 500)));
             int interval = Math.Max(500, GetInt(cfg, "interval", 5000));
+            /* 扫描范围与并发都可调：原来写死 1–254 / 并发 32，既扫不了 .1–.100 这种小段，
+               也没法在小路由器上把并发降下来（32 并发会把消费级设备打丢包，在线主机被误判）。 */
+            int fromHost = Math.Max(1, Math.Min(254, GetInt(cfg, "from", 1)));
+            int toHost = Math.Max(1, Math.Min(254, GetInt(cfg, "to", 254)));
+            if (toHost < fromHost) { int tmp = fromHost; fromHost = toHost; toHost = tmp; }
+            int subnetConc = Math.Max(1, Math.Min(128, GetInt(cfg, "concurrency", 32)));
             /* 轮次：默认扫 3 轮；0 或负数 = 一直扫到手动停止 */
             int wantRounds = GetInt(cfg, "count", 3);
             int maxRounds = wantRounds <= 0 ? int.MaxValue : Math.Max(1, wantRounds);
@@ -1793,7 +1960,7 @@ namespace AtkkPingHeroUI
                     long roundStart = Stopwatch.GetTimestamp();
                     var roundResults = new List<Dictionary<string, object>>();
                     var roundLock = new object();
-                    System.Threading.Tasks.Parallel.For(1, 255, new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = 32 }, i =>
+                    System.Threading.Tasks.Parallel.For(fromHost, toHost + 1, new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = subnetConc }, i =>
                     {
                         if (stopRequested) return;
                         string ip = baseIp + "." + i;
@@ -2915,8 +3082,9 @@ namespace AtkkPingHeroUI
            便于计划任务 / 监控脚本调用，不创建任何窗口。 */
         internal static int RunCli(string[] args)
         {
-            string host = null, outFile = null, mode = "icmp";
-            int count = 4, interval = 1000, timeout = 1000, maxHops = 30;
+            string host = null, outFile = null, mode = "icmp", reqPath = "/";
+            bool insecure = false;
+            int count = 4, interval = 1000, timeout = 1000, maxHops = 30, port = 0;
             try
             {
                 for (int i = 1; i < args.Length; i++)
@@ -2929,6 +3097,9 @@ namespace AtkkPingHeroUI
                     else if (a == "-m" || a == "--mode") { mode = args[++i]; }
                     else if (a == "-o" || a == "--out") { outFile = args[++i]; }
                     else if (a == "--hops") { maxHops = Convert.ToInt32(args[++i]); }
+                    else if (a == "-p" || a == "--port") { port = Convert.ToInt32(args[++i]); }
+                    else if (a == "--path") { reqPath = args[++i]; }
+                    else if (a == "--insecure") { insecure = true; }
                 }
             }
             catch { Console.Error.WriteLine("参数解析失败"); return 64; }
@@ -2938,6 +3109,20 @@ namespace AtkkPingHeroUI
             sb.AppendLine("time,seq,target,address,rtt_ms,status,category,message");
             int okCount = 0, sent = 0;
 
+            if (mode == "http" || mode == "https")
+            {
+                var pb = new PingBridge(null);
+                var cfg = new Dictionary<string, object>
+                {
+                    { "mode", mode }, { "host", host },
+                    { "port", port > 0 ? port : (mode == "https" ? 443 : 80) },
+                    { "path", string.IsNullOrEmpty(reqPath) ? "/" : reqPath },
+                    { "timeout", timeout }, { "count", count }, { "interval", interval },
+                    { "tlsInsecure", insecure }, { "forever", false }
+                };
+                pb.RunHttpHeadless(cfg);
+                return 0;
+            }
             if (mode == "mtr")
             {
                 for (int ttl = 1; ttl <= maxHops; ttl++)
@@ -3005,6 +3190,15 @@ namespace AtkkPingHeroUI
                 }
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            /* 崩溃留痕：以前未处理异常直接闪退，用户只看到窗口没了 */
+            Application.ThreadException += delegate(object sender, System.Threading.ThreadExceptionEventArgs e)
+            {
+                PingBridge.Note("ThreadException", e.Exception);
+            };
+            AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs e)
+            {
+                PingBridge.Note("UnhandledException", e.ExceptionObject as Exception ?? new Exception("unknown"));
+            };
             Application.Run(new MainForm());
             }
         }

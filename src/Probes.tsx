@@ -323,6 +323,10 @@ export function SubnetPanel({ localIp }: { localIp: string }) {
   const [timeout, setTimeout_] = useState(500);
   const [interval, setInterval_] = useState(5000);
   const [roundsLimit, setRoundsLimit] = useState(3);
+  /* 扫描范围与并发可调：原来写死 1–254 / 并发 32，小段扫不了，小路由器还会被判离线 */
+  const [fromHost, setFromHost] = useState(1);
+  const [toHost, setToHost] = useState(254);
+  const [conc, setConc] = useState(32);
   const [running, setRunning] = useState(false);
   const [cells, setCells] = useState<Record<number, Cell>>({});
   const [lastRound, setLastRound] = useState('');
@@ -354,11 +358,16 @@ export function SubnetPanel({ localIp }: { localIp: string }) {
     const b = cleanBase();
     if (b.split('.').length !== 3) { addToast({ title: '网段格式示例：192.168.1', color: 'warning', timeout: 2500 }); return; }
     setCells({}); setRounds(0); setLastRound('');
-    const r = await atkk.start({ mode: 'subnet', base: b, timeout, interval, count: roundsLimit });
+    const r = await atkk.start({
+      mode: 'subnet', base: b, timeout, interval, count: roundsLimit,
+      from: Math.min(fromHost, toHost), to: Math.max(fromHost, toHost), concurrency: conc,
+    });
     if (r && !r.ok) addToast({ title: '无法开始', description: r.error, color: 'danger', timeout: 3000 });
   };
   const stop = async () => { await atkk.stop(); };
-  const list = Object.values(cells);
+  const lo = Math.min(fromHost, toHost), hi = Math.max(fromHost, toHost);
+  const nodeCount = hi - lo + 1;
+  const list = Object.keys(cells).map(Number).filter((n) => n >= lo && n <= hi).map((n) => cells[n]);
   const online = list.filter((c) => c.ok).length;
   const probed = list.length;
   const offline = probed - online;
@@ -367,8 +376,13 @@ export function SubnetPanel({ localIp }: { localIp: string }) {
   return (
     <div className="flex h-[calc(100vh-48px)] min-h-0 gap-3 p-3">
       <aside className={`${cardCls} flex w-[310px] shrink-0 flex-col gap-3 p-4`}>
-        <div className="section-caption"><Network size={14} /> 网段 Ping（/24 · 254 台主机）</div>
-        <div><Label>网段前缀（探测 x.x.x.1 ~ 254）</Label><Input size="sm" value={base} onValueChange={setBase} placeholder="例如 192.168.1" classNames={{ inputWrapper: `${inputCls.inputWrapper} h-9 min-h-9 !px-3`, input: 'font-mono !text-[13px] !text-slate-800' }} /></div>
+        <div className="section-caption"><Network size={14} /> 网段 Ping（/24 · 自定义范围）</div>
+        <div><Label>网段前缀</Label><Input size="sm" value={base} onValueChange={setBase} placeholder="例如 192.168.1" classNames={{ inputWrapper: `${inputCls.inputWrapper} h-9 min-h-9 !px-3`, input: 'font-mono !text-[13px] !text-slate-800' }} /></div>
+        <div className="grid grid-cols-3 gap-2">
+          <div><Label>起始</Label><Num value={fromHost} onChange={setFromHost} min={1} max={254} w="w-full" /></div>
+          <div><Label>结束</Label><Num value={toHost} onChange={setToHost} min={1} max={254} w="w-full" /></div>
+          <div><Label>并发</Label><Num value={conc} onChange={setConc} min={1} max={128} w="w-full" /></div>
+        </div>
         <div className="grid grid-cols-2 gap-3">
           <div><Label>单机超时</Label><Num value={timeout} onChange={setTimeout_} min={100} max={10000} w="w-full" suffix="ms" /></div>
           <div><Label>轮询间隔</Label><Num value={interval} onChange={setInterval_} min={500} max={60000} w="w-full" suffix="ms" /></div>
@@ -385,19 +399,19 @@ export function SubnetPanel({ localIp }: { localIp: string }) {
           <div className="flex items-center gap-2"><i className="h-3 w-3 rounded-[4px] bg-emerald-500" /> 在线（显示延迟）</div>
           <div className="flex items-center gap-2"><i className="h-3 w-3 rounded-[4px] bg-rose-500" /> 无响应 / 超时</div>
           <div className="flex items-center gap-2"><i className="h-3 w-3 rounded-[4px] bg-slate-200" /> 待探测</div>
-          <div className="pt-1 text-[11px] text-slate-400">每格对应一个 IP 的最后一段（1–254），悬停可查看完整 IP、延迟与丢包率。{lastRound && <><br />最近完成：{lastRound}</>}</div>
+          <div className="pt-1 text-[11px] text-slate-400">每格对应一个 IP 的最后一段（{lo}–{hi}），悬停可查看完整 IP、延迟与丢包率。{lastRound && <><br />最近完成：{lastRound}</>}</div>
         </div>
       </aside>
       <main className="flex min-w-0 flex-1 flex-col gap-3">
         <div className={`${cardCls} flex min-h-0 flex-1 flex-col p-4`}>
           <div className="mb-3 flex items-center justify-between">
-            <div className="section-caption"><Activity size={13} /> {cleanBase() || '网段'} .1 – .254 主机存活方格图</div>
-            <div className="font-mono text-[11.5px] text-slate-500">在线 {online} · 未响应 {offline} · 待探测 {254 - probed}</div>
+            <div className="section-caption"><Activity size={13} /> {cleanBase() || '网段'} .{lo} – .{hi} 主机存活方格图</div>
+            <div className="font-mono text-[11.5px] text-slate-500">在线 {online} · 未响应 {offline} · 待探测 {Math.max(0, nodeCount - probed)}</div>
           </div>
           <div className="console-scroll min-h-0 flex-1">
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(16, minmax(0, 1fr))', gap: '5px' }}>
-              {Array.from({ length: 254 }, (_, idx) => {
-                const n = idx + 1; const c = cells[n];
+              {Array.from({ length: nodeCount }, (_, idx) => {
+                const n = lo + idx; const c = cells[n];
                 const tip = `${cleanBase()}.${n} · ` + (!c ? '待探测' : `${c.ok ? '在线' : '无响应'} · 最后延迟 ${c.last ?? '--'}ms · 成功 ${c.recv || 0}/${c.sent || 0}`);
                 const style = !c ? 'border-slate-200 bg-slate-100/80 text-slate-400' : c.ok ? (c.rtt !== null && c.rtt < 10 ? 'border-emerald-500/50 bg-emerald-500 text-white' : c.rtt !== null && c.rtt < 50 ? 'border-emerald-400/50 bg-emerald-400 text-white' : 'border-amber-400/60 bg-amber-400 text-white') : 'border-rose-400/60 bg-rose-500 text-white';
                 return (
@@ -427,9 +441,10 @@ export function HttpPanel({ ifaces }: { ifaces: Iface[] }) {
   const [count, setCount] = useState(4);
   const [forever, setForever] = useState(false);
   const [sourceIp, setSourceIp] = useState('');
+  const [ignoreCert, setIgnoreCert] = useState(false);
   const { lines, setLines, stats, running, start, stop } = useProbe();
   const switchProto = (p: 'http' | 'https') => { setProtocol(p); if (p === 'https' && port === 80) setPort(443); if (p === 'http' && port === 443) setPort(80); };
-  const go = () => start({ mode: protocol, host: host.trim(), port, path: path || '/', interval, timeout: Math.max(timeout, 300), count: forever ? 1 : count, forever, sourceIp });
+  const go = () => start({ mode: protocol, host: host.trim(), port, path: path || '/', interval, timeout: Math.max(timeout, 300), count: forever ? 1 : count, forever, sourceIp, tlsInsecure: ignoreCert });
   return (
     <div className="flex h-[calc(100vh-48px)] min-h-0 gap-3 p-3">
       <aside className={`${cardCls} flex w-[350px] shrink-0 flex-col gap-3 p-4`}>
@@ -447,7 +462,10 @@ export function HttpPanel({ ifaces }: { ifaces: Iface[] }) {
           <div><Label>源网卡 / 源 IP</Label><SourceSelect ifaces={ifaces} value={sourceIp} onChange={setSourceIp} /></div>
         </div>
         <label className="flex items-center gap-2 text-[12.5px] text-slate-600"><input type="checkbox" checked={forever} onChange={(e) => setForever(e.target.checked)} className="h-4 w-4 accent-blue-600" /> 永远探测直到手动停止</label>
-        <div className="rounded-xl border border-indigo-200/70 bg-indigo-50/60 px-3 py-2 text-[11px] leading-relaxed text-indigo-800/80">每轮记录 DNS/建连、TLS 握手（HTTPS）、首字节 TTFB、响应状态码与总耗时；HTTPS 忽略本机证书校验错误。</div>
+        {protocol === 'https' && (
+          <label className="flex items-center gap-2 text-[12.5px] text-slate-600"><input type="checkbox" checked={ignoreCert} onChange={(e) => setIgnoreCert(e.target.checked)} className="h-4 w-4 accent-blue-600" /> 忽略证书错误（自签 / 过期也判连通）</label>
+        )}
+        <div className="rounded-xl border border-indigo-200/70 bg-indigo-50/60 px-3 py-2 text-[11px] leading-relaxed text-indigo-800/80">每轮记录 DNS/建连、TLS 握手（HTTPS）、首字节 TTFB、响应状态码与总耗时。HTTPS 默认校验证书，自签 / 过期 / 域名不符判失败；结果行会带协商协议与证书剩余天数。</div>
         <div className="mt-auto"><ProbeAction running={running} onStart={go} onStop={stop} /></div>
       </aside>
       <main className="flex min-w-0 flex-1 flex-col gap-3">

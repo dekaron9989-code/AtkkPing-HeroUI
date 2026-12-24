@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from './motion';
 import {
   Button, Checkbox, Chip, Input,
@@ -62,6 +62,23 @@ type Stat = {
 };
 
 type LineItem = { id: number; line: string; level: string; category?: string; seq?: number; rtt?: number; size?: number; tooLate?: boolean };
+
+/* 日志行 memo 化：最快 Ping 时每帧都会追加一行，原来整表 500 行每帧全量 diff，
+   长跑时 CPU 一直挂在渲染上。行内容按 id 不再变化，只让新行挂载即可。
+   顺手修掉 rtt=null 也当成 0ms 显示成「<1ms」的老瑕疵。 */
+const LogRow = memo(function LogRow({ l, tone, onCtx }: { l: LineItem; tone: string; onCtx: (e: React.MouseEvent, l: LineItem) => void }) {
+  return (
+    <div onContextMenu={(e) => onCtx(e, l)} className={`flex items-start gap-1.5 ${tone}`}>
+      {l.seq !== undefined && <span className="mt-[2px] shrink-0 rounded bg-slate-100 px-1 text-[10px] text-slate-500">#{l.seq}</span>}
+      <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{l.line}</span>
+      {typeof l.rtt === 'number' && (
+        <span className={`mt-[1px] shrink-0 rounded px-1.5 text-[10px] ${l.tooLate ? 'bg-amber-100 text-amber-700' : 'bg-emerald-50 text-emerald-600'}`}>
+          {l.rtt < 1 ? '<1ms' : `${l.rtt}ms`}
+        </span>
+      )}
+    </div>
+  );
+});
 type HistoryPoint = { seq: number; rtt: number | null; size: number };
 
 const DEFAULT_CONFIG: Config = {
@@ -362,6 +379,8 @@ export default function App() {
         addToast({ title: '权限不足', description: ev.message || '需要以管理员身份运行', color: 'danger', timeout: 6000 });
       } else if (ev.type === 'validation') {
         addToast({ title: '参数校验失败', description: ev.message, color: 'danger', timeout: 5000 });
+      } else if (ev.type === 'warn') {
+        addToast({ title: ev.title || '提示', description: ev.message, color: 'warning', timeout: 6000 });
       } else if (ev.type === 'error') {
         addToast({ title: 'ICMP 错误', description: ev.message, color: 'danger', timeout: 5000 });
       }
@@ -573,6 +592,11 @@ export default function App() {
       default: return 'text-emerald-700';
     }
   };
+
+  /* 传给 memo 行的回调必须稳定，否则 memo 形同虚设 */
+  const rowCtxRef = useRef(openCtx);
+  rowCtxRef.current = openCtx;
+  const rowCtx = useCallback((e: React.MouseEvent, l: LineItem) => { rowCtxRef.current(e, l); }, []);
 
   const startDrag = (e: React.MouseEvent) => {
     if (e.button !== 0) return;
@@ -926,17 +950,7 @@ export default function App() {
                       <span className="text-[11.5px]">输入目标主机并点击「开始」启动 ICMP 丢包探测</span>
                     </motion.div>
                   ) : shownLines.map((l) => (
-                    <motion.div key={l.id} initial={{ opacity: 0, x: -6 }} animate={{ opacity: 1, x: 0 }} transition={{ duration: 0.14 }}
-                      onContextMenu={(e) => openCtx(e, l)}
-                      className={`flex items-start gap-1.5 ${lineColor(l)}`}>
-                      {l.seq !== undefined && <span className="mt-[2px] shrink-0 rounded bg-slate-100 px-1 text-[10px] text-slate-500">#{l.seq}</span>}
-                      <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{l.line}</span>
-                      {l.rtt !== undefined && (
-                        <span className={`mt-[1px] shrink-0 rounded px-1.5 text-[10px] ${l.tooLate ? 'bg-amber-100 text-amber-700' : 'bg-emerald-50 text-emerald-600'}`}>
-                          {l.rtt < 1 ? '<1ms' : `${l.rtt}ms`}
-                        </span>
-                      )}
-                    </motion.div>
+                    <LogRow key={l.id} l={l} tone={lineColor(l)} onCtx={rowCtx} />
                   ))}
                 </AnimatePresence>
               </div>
@@ -1128,7 +1142,7 @@ export default function App() {
             <div className="my-2 h-px bg-slate-100" />
             <div className="space-y-1.5 text-[12.5px] leading-relaxed text-slate-600">
               <p className="text-slate-700">本软件基于 <span className="font-semibold text-slate-900">ATKKPING</span> 修改：保留其 ICMP 探测思路与界面信息布局，界面用 React + HeroUI 重做，宿主改为 C# WinForms + WebView2，并新增 TCP / HTTP(S) / Tracert / 网段 / 多目标等模式。</p>
-              <p>v1.4.3 · TCP 端口范围扫描 + 开放端口服务方块图 / 快速并发探测 / IP 归属地查询 / 全站无动画</p>
+              <p>v1.4.4 · HTTPS 证书真实校验（可忽略）并显示到期天数 / 网段自定义扫描范围与并发 / 静默失败留痕 host.log</p>
               <p className="text-slate-500">原版 Copyright (C) 2000 by Tomoyoshi Tsuchiya · Allied Telesis, K.K. Systems Engineerings</p>
               <p className="text-[11.5px] text-slate-400">开源地址：github.com/dekaron9989-code/AtkkPing-HeroUI</p>
             </div>
