@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Button, Input, Modal, ModalBody, ModalContent, ModalFooter, ModalHeader, addToast } from '@heroui/react';
+import { Button, Input, addToast } from '@heroui/react';
 import { Copy, Globe2, MapPin, RadioTower, Search, Server, Timer } from 'lucide-react';
 import { atkk } from './bridge';
 
@@ -68,17 +68,19 @@ export function IpLookupModal({
     catch { addToast({ title: '复制失败', color: 'danger', timeout: 1600 }); }
   };
 
+  if (!open) return null;
+
   return (
-    <Modal isOpen={open} onOpenChange={(o) => !o && onClose()} placement="center" backdrop="opaque"
-      classNames={{ base: 'w-[460px] max-w-[92vw]', backdrop: 'bg-slate-900/30' }}>
-      <ModalContent className="rounded-2xl border border-slate-200 bg-white shadow-2xl">
-        <ModalHeader className="flex items-center gap-2 pb-1.5 text-[15px] font-bold text-slate-900">
+    <div className="static-mask" onClick={onClose}>
+      <div className="static-card" style={{ width: 480 }} onClick={(e) => e.stopPropagation()}>
+        <div className="static-head">
           <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-sky-50"><Globe2 size={15} className="text-sky-600" /></span>
           IP 归属地查询
           <span className="ml-auto text-[10.5px] font-normal text-slate-400">vore.top / ip-api / ip.sb</span>
-        </ModalHeader>
+          <button className="static-x" type="button" onClick={onClose}>×</button>
+        </div>
 
-        <ModalBody className="gap-2.5 py-1.5">
+        <div className="static-body space-y-2">
           <div className="flex items-center gap-2">
             <Input size="sm" value={ip} onValueChange={setIp} placeholder="留空查本机公网 IP，或填 IP / 域名"
               onKeyDown={(e) => { if (e.key === 'Enter') query(ip); }}
@@ -134,9 +136,9 @@ export function IpLookupModal({
               正在解析归属地…
             </div>
           )}
-        </ModalBody>
+        </div>
 
-        <ModalFooter className="gap-2 pt-1">
+        <div className="static-foot">
           <Button size="sm" variant="light" className="h-8 px-3 text-[12.5px] text-slate-500" onPress={() => copy(summary)}
             isDisabled={!geo || !geo.ok}>
             <Copy size={12} /> 复制结果
@@ -148,8 +150,8 @@ export function IpLookupModal({
             </Button>
           )}
           <Button size="sm" color="primary" className="h-8 px-4 text-[12.5px] font-semibold" onPress={onClose}>关闭</Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
+        </div>
+      </div>
+    </div>
   );
 }

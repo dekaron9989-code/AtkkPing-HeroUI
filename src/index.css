@@ -379,3 +379,84 @@ html, body, #root {
   box-shadow: 0 18px 48px -20px rgba(15, 23, 42, 0.5);
   contain: layout paint;
 }
+
+/* ============ 通用静态弹窗（数据量选项 / Ping 日志 / 注意消息 / 权限提示） ============
+   与 HeroUI Modal 无关：挂载即最终形态，没有测宽、没有 fade/scale、没有遮罩模糊，
+   在 WebView2 里点开不会再闪一下。 */
+.static-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(15, 23, 42, 0.28);
+}
+.static-card {
+  max-width: 92vw;
+  max-height: 88vh;
+  overflow: auto;
+  border: 1px solid rgba(226, 232, 240, 0.95);
+  border-radius: 16px;
+  background: #ffffff;
+  box-shadow: 0 18px 48px -20px rgba(15, 23, 42, 0.5);
+  contain: layout paint;
+}
+.static-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 14px 4px;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: #0f172a;
+}
+.static-head > span { min-width: 0; }
+.static-x {
+  margin-left: auto;
+  padding: 0 5px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  font-size: 16px;
+  line-height: 1;
+  color: #94a3b8;
+}
+.static-x:hover { color: #475569; background: #f1f5f9; }
+.static-body { padding: 8px 14px 4px; }
+.static-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 8px 14px 13px;
+}
+
+/* ============ 标题栏「选项」菜单：静态绝对定位浮层 ============
+   原来用 HeroUI Dropdown，popover 有淡入 + 定位测量，WebView2 下点开必闪一帧。 */
+.menu-anchor { position: relative; display: flex; align-items: center; }
+.menu-scrim { position: fixed; inset: 0; z-index: 40; }
+.menu-pop {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 50;
+  min-width: 186px;
+  padding: 4px;
+  border: 1px solid rgba(226, 232, 240, 0.95);
+  border-radius: 12px;
+  background: #ffffff;
+  box-shadow: 0 14px 34px -16px rgba(15, 23, 42, 0.4);
+  -webkit-app-region: no-drag;
+}
+.menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  text-align: left;
+}
+.menu-item:hover { background: #f1f5f9; }

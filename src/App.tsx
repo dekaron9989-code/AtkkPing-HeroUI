@@ -1,8 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from './motion';
 import {
-  Button, Checkbox, Chip, Divider, Dropdown, DropdownItem, DropdownMenu,
-  DropdownTrigger, Input, Modal, ModalBody, ModalContent, ModalFooter, ModalHeader,
+  Button, Checkbox, Chip, Input,
   Radio, RadioGroup, Tooltip, addToast,
 } from '@heroui/react';
 import {
@@ -220,7 +219,7 @@ function Section({ title, icon, open, onToggle, children, custom = 0 }: {
   title: string; icon: React.ReactNode; open: boolean; onToggle: () => void; children: React.ReactNode; custom?: number;
 }) {
   return (
-    <motion.div variants={fadeUp} initial="hidden" animate="show" custom={custom} className="glass-card rounded-2xl px-3 py-2.5">
+    <motion.div variants={fadeUp} initial="hidden" animate="show" custom={custom} className="glass-card rounded-xl px-3 py-2">
       <button className="flex w-full items-center gap-1.5" onClick={onToggle} type="button">
         <span className="section-caption">{icon}{title}</span>
         <ChevronDown size={13} className={`ml-auto text-slate-400 transition-transform ${open ? '' : '-rotate-90'}`} />
@@ -229,11 +228,33 @@ function Section({ title, icon, open, onToggle, children, custom = 0 }: {
         {open && (
           <motion.div initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }} exit={{ height: 0, opacity: 0 }}
             transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }} style={{ overflow: 'hidden' }}>
-            <div className="mt-2">{children}</div>
+            <div className="mt-1.5">{children}</div>
           </motion.div>
         )}
       </AnimatePresence>
     </motion.div>
+  );
+}
+
+/* 静态弹窗：不用 HeroUI Modal —— WebView2 下 Modal 的 presence/measure 会先渲染一帧测量尺寸，
+   视觉上就是闪一下。这里打开即定型，零动画零重绘。 */
+function StaticModal({ open, onClose, title, icon, width = 440, footer, children }: {
+  open: boolean; onClose: () => void; title: string; icon?: React.ReactNode; width?: number;
+  footer?: React.ReactNode; children: React.ReactNode;
+}) {
+  if (!open) return null;
+  return (
+    <div className="static-mask" onClick={onClose}>
+      <div className="static-card" style={{ width }} onClick={(e) => e.stopPropagation()}>
+        <div className="static-head">
+          {icon}
+          <span>{title}</span>
+          <button className="static-x" type="button" onClick={onClose}>×</button>
+        </div>
+        <div className="static-body">{children}</div>
+        {footer && <div className="static-foot">{footer}</div>}
+      </div>
+    </div>
   );
 }
 
@@ -264,6 +285,7 @@ export default function App() {
   const [status, setStatus] = useState<'idle' | 'running' | 'stopped'>('idle');
   const [filter, setFilter] = useState<'all' | 'reply' | 'timeout' | 'error'>('all');
   const [modal, setModal] = useState<null | 'dataSize' | 'pingLog' | 'notice' | 'about' | 'permission'>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [localIp, setLocalIp] = useState('127.0.0.1');
   const [version, setVersion] = useState('1.3.3');
   const [logPath, setLogPath] = useState('');
@@ -631,37 +653,34 @@ export default function App() {
           <button className="win-btn" onClick={() => { const next = !miniOn; setMiniOn(next); atkk.miniToggle(next); }} title={miniOn ? '关闭迷你面板' : '迷你面板（置顶小窗）'}>
             <Monitor size={16} className={miniOn ? 'text-blue-500' : ''} />
           </button>
-          <Dropdown placement="bottom-end">
-            <DropdownTrigger>
-              <button className="win-btn" title="选项"><SlidersHorizontal size={16} /></button>
-            </DropdownTrigger>
-            <DropdownMenu aria-label="选项" variant="flat" classNames={{ base: 'min-w-[170px] border border-slate-200 bg-white p-1 shadow-xl' }}>
-              <DropdownItem key="saveSession" startContent={<Save size={15} className="text-emerald-500" />} onPress={handleSaveSession}>
-                <span className="text-[13px] text-slate-700">保存会话(S)...</span>
-              </DropdownItem>
-              <DropdownItem key="loadSession" startContent={<FolderOpen size={15} className="text-emerald-600" />} onPress={handleLoadSession}>
-                <span className="text-[13px] text-slate-700">载入会话(O)...</span>
-              </DropdownItem>
-              <DropdownItem key="ipLookup" startContent={<Globe2 size={15} className="text-sky-500" />} onPress={() => setIpLookup({ open: true, ip: '' })}>
-                <span className="text-[13px] text-slate-700">IP 归属地查询(I)...</span>
-              </DropdownItem>
-              <DropdownItem key="testAlert" startContent={<AlertTriangle size={15} className="text-amber-500" />} onPress={() => atkk.testAlert()}>
-                <span className="text-[13px] text-slate-700">测试阈值通知</span>
-              </DropdownItem>
-              <DropdownItem key="log" startContent={<FileText size={15} className="text-blue-500" />} onPress={() => setModal('pingLog')}>
-                <span className="text-[13px] text-slate-700">Ping 日志(L)...</span>
-              </DropdownItem>
-              <DropdownItem key="default" startContent={<RotateCcw size={15} className="text-indigo-500" />} onPress={handleReset}>
-                <span className="text-[13px] text-slate-700">默认设置(D)</span>
-              </DropdownItem>
-              <DropdownItem key="notice" startContent={<Info size={15} className="text-amber-500" />} onPress={() => setModal('notice')}>
-                <span className="text-[13px] text-slate-700">注意消息(M)</span>
-              </DropdownItem>
-              <DropdownItem key="about" startContent={<Sparkles size={15} className="text-sky-500" />} onPress={() => setModal('about')}>
-                <span className="text-[13px] text-slate-700">关于(A)...</span>
-              </DropdownItem>
-            </DropdownMenu>
-          </Dropdown>
+          {/* 选项菜单：静态绝对定位浮层（HeroUI Dropdown 的 popover 在 WebView2 下会闪一帧） */}
+          <div className="menu-anchor">
+            <button className="win-btn" title="选项" onClick={() => setMenuOpen((v) => !v)}><SlidersHorizontal size={16} /></button>
+            {menuOpen && (
+              <>
+                <div className="menu-scrim" onClick={() => setMenuOpen(false)} />
+                <div className="menu-pop">
+                  {([
+                    ['saveSession', <Save size={15} className="text-emerald-500" />, '保存会话(S)...', handleSaveSession],
+                    ['loadSession', <FolderOpen size={15} className="text-emerald-600" />, '载入会话(O)...', handleLoadSession],
+                    ['ipLookup', <Globe2 size={15} className="text-sky-500" />, 'IP 归属地查询(I)...', () => setIpLookup({ open: true, ip: '' })],
+                    ['testAlert', <AlertTriangle size={15} className="text-amber-500" />, '测试阈值通知', () => atkk.testAlert()],
+                    ['log', <FileText size={15} className="text-blue-500" />, 'Ping 日志(L)...', () => setModal('pingLog')],
+                    ['default', <RotateCcw size={15} className="text-indigo-500" />, '默认设置(D)', handleReset],
+                    ['notice', <Info size={15} className="text-amber-500" />, '注意消息(M)', () => setModal('notice')],
+                    ['about', <Sparkles size={15} className="text-sky-500" />, '关于(A)...', () => setModal('about')],
+                  ] as const).map(([key, icon, label, run]) => (
+                    <button key={key} className="menu-item" type="button"
+                      onClick={() => { setMenuOpen(false); (run as () => void)(); }}>
+                      <span className="flex h-4 w-4 shrink-0 items-center justify-center">{icon}</span>
+                      <span className="text-[13px] text-slate-700">{label}</span>
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
+        
           <button className="win-btn" onClick={() => atkk.minimize()} title="最小化"><Minus size={16} /></button>
           <button className="win-btn" onClick={() => { atkk.toggleMaximize(); setMaximized((v) => !v); }} title={maximized ? '还原' : '最大化'}>
             {maximized ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
@@ -741,7 +760,7 @@ export default function App() {
           {/* --- Parameters --- */}
           <Section title="探测参数" icon={<SlidersHorizontal size={13} />} open={config.ui.paramsOpen}
             onToggle={() => patchNested('ui', { paramsOpen: !config.ui.paramsOpen })} custom={1}>
-            <div className="flex flex-col gap-2">
+            <div className="flex flex-col gap-1.5">
               <div className="flex items-center gap-2">
                 <span className="w-[30px] shrink-0 text-[12px] text-slate-500">间隔</span>
                 <TinyNum value={config.interval} onChange={(v) => patch({ interval: v })} min={1} max={60000} disabled={config.ignoreInterval} w="w-[76px]" suffix="ms" />
@@ -756,11 +775,13 @@ export default function App() {
                   <Chk checked={config.df} onChange={(v) => patch({ df: v })}>不分割数据包</Chk>
                 </span>
               </div>
-              <div>
-                <div className="mb-1 text-[11.5px] text-slate-500">源网卡 / 源 IP（多网卡出口选择）</div>
-                <SourceSelect ifaces={ifaces} value={config.sourceIp || ''} onChange={(v) => patch({ sourceIp: v })} />
-                {!!config.sourceIp && <div className="mt-1 text-[10px] leading-relaxed text-amber-600">指定源地址后走 Raw ICMP 发包，需要管理员权限。</div>}
+              <div className="flex items-center gap-2">
+                <span className="w-[30px] shrink-0 text-[12px] text-slate-500" title="多网卡机器可以指定出口网卡，指定后走 Raw ICMP 发包（需管理员）">网卡</span>
+                <div className="min-w-0 flex-1">
+                  <SourceSelect ifaces={ifaces} value={config.sourceIp || ''} onChange={(v) => patch({ sourceIp: v })} />
+                </div>
               </div>
+              {!!config.sourceIp && <div className="text-[10px] leading-relaxed text-amber-600">已指定源地址：走 Raw ICMP 发包，需要管理员权限。</div>}
               <div className="flex items-center gap-2">
                 <span className="w-[30px] shrink-0 text-[12px] text-slate-500">TTL</span>
                 <TinyNum value={config.ttl} onChange={(v) => patch({ ttl: v })} min={1} max={255} w="w-[62px]" />
@@ -785,12 +806,12 @@ export default function App() {
                 </button>
               </div>
               <div className="flex items-center gap-1.5">
-                <Button size="md" variant="flat" className="glow-btn h-8 min-w-0 flex-1 rounded-lg border border-blue-200 bg-blue-50 px-2 text-[11.5px] font-medium text-blue-600"
+                <Button size="md" variant="flat" className="glow-btn h-7 min-w-0 flex-1 rounded-lg border border-blue-200 bg-blue-50 px-2 text-[11px] font-medium text-blue-600"
                   onPress={() => { patch({ dataSize: 1472 }); addToast({ title: '已设置最大 MTU', description: '数据量 1472 字节（以太网）', color: 'success', timeout: 1500 }); }}>
-                  <Gauge size={12} /> 最大 MTU
+                  <Gauge size={11} /> 最大 MTU
                 </Button>
-                <Button size="md" variant="flat" className="glow-btn h-8 min-w-0 flex-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2 text-[11.5px] font-medium text-indigo-600" onPress={() => setModal('dataSize')}>
-                  <Database size={12} /> 数据量选项
+                <Button size="md" variant="flat" className="glow-btn h-7 min-w-0 flex-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2 text-[11px] font-medium text-indigo-600" onPress={() => setModal('dataSize')}>
+                  <Database size={11} /> 数据量选项
                 </Button>
               </div>
             </div>
@@ -799,7 +820,7 @@ export default function App() {
           {/* --- Auto stop --- */}
           <Section title="停止条件" icon={<Timer size={13} />} open={config.ui.stopOpen}
             onToggle={() => patchNested('ui', { stopOpen: !config.ui.stopOpen })} custom={2}>
-            <div className="flex flex-col gap-2">
+            <div className="flex flex-col gap-1.5">
               <div className="flex items-center gap-2">
                 <Chk checked={config.stopOn.enabled} onChange={(v) => patchNested('stopOn', { enabled: v })}>当</Chk>
                 <TinyNum value={config.stopOn.count} onChange={(v) => patchNested('stopOn', { count: v })} min={1} max={999999} disabled={!config.stopOn.enabled} w="w-[58px]" />
@@ -816,28 +837,10 @@ export default function App() {
                 <TinyNum value={config.stopAfterSeconds.seconds} onChange={(v) => patchNested('stopAfterSeconds', { seconds: v })} min={1} max={999999} disabled={!config.stopAfterSeconds.enabled} w="w-[58px]" />
                 <span className="text-[12.5px] text-slate-500">秒后停止</span>
               </div>
-              <Chk checked={config.stopOnError} onChange={(v) => patch({ stopOnError: v })}>出现除超时外的错误时停止</Chk>
-              <span className="flex items-center gap-1 text-[10.5px] text-slate-400"><Info size={11} /> 任一条件满足即停止</span>
-            </div>
-          </Section>
-          <Section title="阈值告警" icon={<AlertTriangle size={13} />} open={config.ui.alertOpen !== false}
-            onToggle={() => patchNested('ui', { alertOpen: !(config.ui.alertOpen !== false) })} custom={3}>
-            <div className="flex flex-col gap-2">
-              <Chk checked={config.alert.enabled} onChange={(v) => patchNested('alert', { enabled: v })}>丢包或延迟超阈值时弹桌面通知</Chk>
-              <div className="flex items-center gap-1.5 text-[12.5px] text-slate-600">
-                <span>丢包 ≥</span>
-                <TinyNum value={config.alert.lossPct} onChange={(v) => patchNested('alert', { lossPct: v })} min={1} max={100} disabled={!config.alert.enabled} w="w-[58px]" />
-                <span>% 或 平均 ≥</span>
-                <TinyNum value={config.alert.rttMs} onChange={(v) => patchNested('alert', { rttMs: v })} min={1} max={60000} disabled={!config.alert.enabled} w="w-[62px]" />
-                <span>ms</span>
+              <div className="flex items-center gap-2">
+                <Chk checked={config.stopOnError} onChange={(v) => patch({ stopOnError: v })}>出现除超时外的错误时停止</Chk>
+                <span className="ml-auto flex shrink-0 items-center gap-1 text-[10px] text-slate-400" title="多个条件都勾选时，任意一条命中就停止"><Info size={10} /> 任一命中即停</span>
               </div>
-              <div className="flex items-center gap-1.5 text-[12.5px] text-slate-600">
-                <span className="shrink-0">Webhook</span>
-                <Input size="sm" value={config.alert.webhook} isDisabled={!config.alert.enabled}
-                  onValueChange={(v) => patchNested('alert', { webhook: v })} placeholder="可选，POST JSON 到该地址"
-                  classNames={{ inputWrapper: 'h-7 min-h-7 rounded-md border border-slate-200 bg-white shadow-none', input: 'font-mono !text-[11px]' }} />
-              </div>
-              <span className="flex items-center gap-1 text-[10.5px] text-slate-400"><Info size={11} /> 同一目标 60 秒内只提醒一次</span>
             </div>
           </Section>
         </aside>
@@ -980,55 +983,48 @@ export default function App() {
       </AnimatePresence>
 
       {/* ============ Data Size Modal ============ */}
-      <Modal isOpen={modal === 'dataSize'} onOpenChange={(o) => !o && setModal(null)} placement="center" backdrop="opaque"
-        classNames={{ base: 'w-[420px] max-w-[92vw]', backdrop: 'bg-slate-900/30' }}>
-        <ModalContent className="rounded-2xl border border-slate-200 bg-white shadow-2xl">
-          <ModalHeader className="flex items-center gap-2 pb-1.5 text-[15px] font-bold text-slate-900">
-            <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-50"><Database size={15} className="text-indigo-600" /></span>
-            数据量 (Data Size) 选项
-          </ModalHeader>
-          <ModalBody className="gap-2.5 py-1.5">
-            <div className="flex gap-3">
-              <RadioGroup value={config.dataSizeMode} onValueChange={(v) => patch({ dataSizeMode: v as any })} classNames={{ base: 'w-[104px] shrink-0', wrapper: 'flex-col gap-2' }}>
-                {([['fixed', '固定(F)'], ['random', '随机(R)'], ['incremental', '递增(I)']] as const).map(([v, t]) => (
-                  <Rad key={v} value={v}>{t}</Rad>
-                ))}
-              </RadioGroup>
-              <div className="flex-1 rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
-                <div className="mb-2 text-[11.5px] font-semibold text-slate-500">随机 &amp; 递增范围</div>
-                <div className="flex flex-col gap-2">
-                  <div className="flex items-center gap-1 text-[12.5px] text-slate-600">
-                    <span>从</span>
-                    <TinyNum value={config.rangeFrom} onChange={(v) => patch({ rangeFrom: v })} min={1} max={999} disabled={config.dataSizeMode === 'fixed'} w="w-[64px]" />
-                    <span>字节 到</span>
-                    <TinyNum value={config.rangeTo} onChange={(v) => patch({ rangeTo: v })} min={1} max={999} disabled={config.dataSizeMode === 'fixed'} w="w-[64px]" />
-                    <span>字节</span>
-                  </div>
-                  <div className="flex items-center gap-1.5 text-[12.5px] text-slate-600">
-                    <span>每档 Ping</span>
-                    <TinyNum value={config.repeatPerSize} onChange={(v) => patch({ repeatPerSize: v })} min={1} max={999999} disabled={config.dataSizeMode === 'fixed'} w="w-[60px]" />
-                    <span>次</span>
-                  </div>
-                </div>
+      <StaticModal open={modal === 'dataSize'} onClose={() => setModal(null)} width={460}
+        title="数据量 (Data Size) 选项"
+        icon={<span className="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-50"><Database size={15} className="text-indigo-600" /></span>}
+        footer={<>
+          <button className="h-8 rounded-lg px-4 text-[13px] text-slate-500 hover:bg-slate-100" onClick={() => setModal(null)}>取消</button>
+          <button className="h-8 rounded-lg bg-blue-600 px-5 text-[13px] font-semibold text-white hover:bg-blue-700" onClick={() => {
+            if (config.dataSizeMode !== 'fixed') {
+              if (config.rangeFrom < 1 || config.rangeTo > 999) { addToast({ title: '范围需在 1 ~ 999 字节之间', color: 'warning', timeout: 2200 }); return; }
+              if (config.rangeFrom >= config.rangeTo) { addToast({ title: '起始字节必须小于结束字节', color: 'warning', timeout: 2200 }); return; }
+            }
+            setModal(null);
+          }}>确定</button>
+        </>}>
+        <div className="flex gap-3">
+          <RadioGroup value={config.dataSizeMode} onValueChange={(v) => patch({ dataSizeMode: v as any })} classNames={{ base: 'w-[104px] shrink-0', wrapper: 'flex-col gap-2' }}>
+            {([['fixed', '固定(F)'], ['random', '随机(R)'], ['incremental', '递增(I)']] as const).map(([v, t]) => (
+              <Rad key={v} value={v}>{t}</Rad>
+            ))}
+          </RadioGroup>
+          <div className="flex-1 rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
+            <div className="mb-2 text-[11.5px] font-semibold text-slate-500">随机 &amp; 递增范围</div>
+            <div className="flex flex-col gap-2">
+              <div className="flex items-center gap-1 text-[12.5px] text-slate-600">
+                <span>从</span>
+                <TinyNum value={config.rangeFrom} onChange={(v) => patch({ rangeFrom: v })} min={1} max={999} disabled={config.dataSizeMode === 'fixed'} w="w-[64px]" />
+                <span>字节 到</span>
+                <TinyNum value={config.rangeTo} onChange={(v) => patch({ rangeTo: v })} min={1} max={999} disabled={config.dataSizeMode === 'fixed'} w="w-[64px]" />
+                <span>字节</span>
+              </div>
+              <div className="flex items-center gap-1.5 text-[12.5px] text-slate-600">
+                <span>每档 Ping</span>
+                <TinyNum value={config.repeatPerSize} onChange={(v) => patch({ repeatPerSize: v })} min={1} max={999999} disabled={config.dataSizeMode === 'fixed'} w="w-[60px]" />
+                <span>次</span>
               </div>
             </div>
-            <div className="rounded-lg border border-amber-200/70 bg-amber-50/70 px-2.5 py-2 font-mono text-[11px] leading-[1.65] text-amber-800/80">
-              0~18 字节 = 60 字节 MTU；1472 字节 = 1514 字节 MTU。<br />
-              以太网中超过 1472 字节的数据量会被分段。
-            </div>
-          </ModalBody>
-          <ModalFooter className="gap-2 pt-1">
-            <Button size="sm" variant="light" className="h-8 px-4 text-[13px] text-slate-500" onPress={() => setModal(null)}>取消</Button>
-            <Button size="sm" color="primary" className="h-8 px-5 text-[13px] font-semibold" onPress={() => {
-              if (config.dataSizeMode !== 'fixed') {
-                if (config.rangeFrom < 1 || config.rangeTo > 999) { addToast({ title: '范围需在 1 ~ 999 字节之间', color: 'warning', timeout: 2200 }); return; }
-                if (config.rangeFrom >= config.rangeTo) { addToast({ title: '起始字节必须小于结束字节', color: 'warning', timeout: 2200 }); return; }
-              }
-              setModal(null);
-            }}>确定</Button>
-          </ModalFooter>
-        </ModalContent>
-      </Modal>
+          </div>
+        </div>
+        <div className="mt-2 rounded-lg border border-amber-200/70 bg-amber-50/70 px-2.5 py-2 font-mono text-[11px] leading-[1.65] text-amber-800/80">
+          0~18 字节 = 60 字节 MTU；1472 字节 = 1514 字节 MTU。<br />
+          以太网中超过 1472 字节的数据量会被分段。
+        </div>
+      </StaticModal>
 
       {/* ============ IP 归属地查询 ============ */}
       <IpLookupModal open={ipLookup.open} initialIp={ipLookup.ip}
@@ -1036,95 +1032,81 @@ export default function App() {
         onUseAsTarget={(v) => { patch({ host: v }); addToast({ title: '已设为目标主机', description: v, color: 'success', timeout: 1600 }); }} />
 
       {/* ============ Ping Log Modal ============ */}
-      <Modal isOpen={modal === 'pingLog'} onOpenChange={(o) => !o && setModal(null)} placement="center" backdrop="opaque"
-        classNames={{ base: 'w-[440px] max-w-[92vw]', backdrop: 'bg-slate-900/30' }}>
-        <ModalContent className="rounded-2xl border border-slate-200 bg-white shadow-2xl">
-          <ModalHeader className="flex items-center gap-2 pb-1.5 text-[15px] font-bold text-slate-900">
-            <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-50"><FileText size={15} className="text-emerald-600" /></span>
-            Ping 日志设置
-          </ModalHeader>
-          <ModalBody className="gap-2.5 py-1.5">
-            <div className="flex items-center justify-between">
-              <span className="text-[13px] font-medium text-slate-700">启用 Ping 日志</span>
-              <Chk checked={config.logSettings.enabled} onChange={(v) => patchNested('logSettings', { enabled: v })}>写入程序目录</Chk>
-            </div>
-            <Divider className="bg-slate-100" />
-            <div className="flex items-center gap-1.5 text-[12.5px] text-slate-600">
-              <Chk checked={config.logSettings.recordTooLate} onChange={(v) => patchNested('logSettings', { recordTooLate: v })}>记录过迟响应（超过平均值的</Chk>
-              <TinyNum value={config.logSettings.overAveragePct} onChange={(v) => patchNested('logSettings', { overAveragePct: v })} min={1} max={10000} w="w-[58px]" />
-              <span className="text-[12.5px]">%）</span>
-            </div>
-            <RadioGroup value={config.logSettings.mode} onValueChange={(v) => patchNested('logSettings', { mode: v as any })} classNames={{ wrapper: 'flex-col gap-2' }}>
-              {([['small', '小型日志：仅最小 / 最大 / 错误'], ['full', '完整日志：所有 Ping 信息'], ['error', '错误日志：仅记录超时与过迟']] as const).map(([v, t]) => (
-                <Rad key={v} value={v}>{t}</Rad>
-              ))}
-            </RadioGroup>
-            <Divider className="bg-slate-100" />
-            <div>
-              <div className="mb-1.5 text-[11.5px] font-semibold text-slate-500">时间戳格式（日志 / CSV 导出）</div>
-              <div className="flex flex-wrap gap-1.5">
-                {TS_FORMATS.map((f) => (
-                  <button key={f.value}
-                    onClick={() => patchNested('logSettings', { timestampFormat: f.value })}
-                    className={`rounded-lg border px-2 py-1 font-mono text-[10.5px] transition ${config.logSettings.timestampFormat === f.value
-                      ? 'border-blue-400 bg-blue-50 text-blue-600' : 'border-slate-200 bg-white text-slate-500 hover:border-blue-300'}`}>
-                    {f.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="rounded-lg border border-sky-200/70 bg-sky-50/60 px-2.5 py-2 font-mono text-[10.5px] leading-[1.65] text-sky-800/80">
-              日志文件名示例：<br />2026Dec23.143000.123from192.168.1.2to127.0.0.1.txt
-            </div>
-          </ModalBody>
-          <ModalFooter className="gap-2 pt-1">
-            <Button size="sm" variant="light" className="h-8 px-4 text-[13px] text-slate-500" onPress={() => setModal(null)}>取消</Button>
-            <Button size="sm" color="primary" className="h-8 px-5 text-[13px] font-semibold" onPress={() => {
-              if (config.logSettings.enabled) patch({ logEnabled: true });
-              setModal(null);
-              addToast({ title: 'Ping 日志设置已保存', color: 'success', timeout: 1600 });
-            }}>确定</Button>
-          </ModalFooter>
-        </ModalContent>
-      </Modal>
+      <StaticModal open={modal === 'pingLog'} onClose={() => setModal(null)} width={460}
+        title="Ping 日志设置"
+        icon={<span className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-50"><FileText size={15} className="text-emerald-600" /></span>}
+        footer={<>
+          <button className="h-8 rounded-lg px-4 text-[13px] text-slate-500 hover:bg-slate-100" onClick={() => setModal(null)}>取消</button>
+          <button className="h-8 rounded-lg bg-blue-600 px-5 text-[13px] font-semibold text-white hover:bg-blue-700" onClick={() => {
+            if (config.logSettings.enabled) patch({ logEnabled: true });
+            setModal(null);
+            addToast({ title: 'Ping 日志设置已保存', color: 'success', timeout: 1600 });
+          }}>确定</button>
+        </>}>
+        <div className="flex items-center justify-between">
+          <span className="text-[13px] font-medium text-slate-700">启用 Ping 日志</span>
+          <Chk checked={config.logSettings.enabled} onChange={(v) => patchNested('logSettings', { enabled: v })}>写入程序目录</Chk>
+        </div>
+        <div className="my-2 h-px bg-slate-100" />
+        <div className="flex items-center gap-1.5 text-[12.5px] text-slate-600">
+          <Chk checked={config.logSettings.recordTooLate} onChange={(v) => patchNested('logSettings', { recordTooLate: v })}>记录过迟响应（超过平均值的</Chk>
+          <TinyNum value={config.logSettings.overAveragePct} onChange={(v) => patchNested('logSettings', { overAveragePct: v })} min={1} max={10000} w="w-[58px]" />
+          <span className="text-[12.5px]">%）</span>
+        </div>
+        <RadioGroup value={config.logSettings.mode} onValueChange={(v) => patchNested('logSettings', { mode: v as any })} classNames={{ base: 'mt-2', wrapper: 'flex-col gap-2' }}>
+          {([['small', '小型日志：仅最小 / 最大 / 错误'], ['full', '完整日志：所有 Ping 信息'], ['error', '错误日志：仅记录超时与过迟']] as const).map(([v, t]) => (
+            <Rad key={v} value={v}>{t}</Rad>
+          ))}
+        </RadioGroup>
+        <div className="my-2 h-px bg-slate-100" />
+        <div>
+          <div className="mb-1.5 text-[11.5px] font-semibold text-slate-500">时间戳格式（日志 / CSV 导出）</div>
+          <div className="flex flex-wrap gap-1.5">
+            {TS_FORMATS.map((f) => (
+              <button key={f.value}
+                onClick={() => patchNested('logSettings', { timestampFormat: f.value })}
+                className={`rounded-lg border px-2 py-1 font-mono text-[10.5px] ${config.logSettings.timestampFormat === f.value
+                  ? 'border-blue-400 bg-blue-50 text-blue-600' : 'border-slate-200 bg-white text-slate-500 hover:border-blue-300'}`}>
+                {f.label}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="mt-2 rounded-lg border border-sky-200/70 bg-sky-50/60 px-2.5 py-2 font-mono text-[10.5px] leading-[1.65] text-sky-800/80">
+          日志文件名示例：<br />2026Dec23.143000.123from192.168.1.2to127.0.0.1.txt
+        </div>
+      </StaticModal>
 
       {/* ============ Notice ============ */}
-      <Modal isOpen={modal === 'notice'} onOpenChange={(o) => !o && setModal(null)} placement="center" backdrop="opaque"
-        classNames={{ base: 'w-[440px] max-w-[92vw]', backdrop: 'bg-slate-900/30' }}>
-        <ModalContent className="rounded-2xl border border-slate-200 bg-white shadow-2xl">
-          <ModalHeader className="flex items-center gap-2 pb-1.5 text-[15px] font-bold text-slate-900"><Info size={16} className="text-amber-500" /> 注意消息</ModalHeader>
-          <ModalBody className="gap-2 py-1.5 text-[13px] leading-relaxed text-slate-600">
-            <p>选中「最快 Ping（忽略间隔）」时，间隔时间仅作为超时使用，不再作为发送间隔，此时 Ping 速度最快。</p>
-            <p>数据量超过 MTU 时数据包会被分段，以太网最大数据量为 1472 字节。</p>
-            <p>抖动、标准差与 P50~P99 百分位基于最近 5000 个成功回包计算，适合长时间巡检。</p>
-            <p>部分 ICMP 模式需要管理员权限，权限不足时程序会给出提示，不会静默失败。</p>
-          </ModalBody>
-          <ModalFooter className="pt-1"><Button size="sm" color="primary" className="h-8 px-5 text-[13px]" onPress={() => setModal(null)}>知道了</Button></ModalFooter>
-        </ModalContent>
-      </Modal>
+      <StaticModal open={modal === 'notice'} onClose={() => setModal(null)} width={460}
+        title="注意消息"
+        icon={<Info size={16} className="text-amber-500" />}
+        footer={<button className="h-8 rounded-lg bg-blue-600 px-5 text-[13px] font-semibold text-white hover:bg-blue-700" onClick={() => setModal(null)}>知道了</button>}>
+        <div className="space-y-1.5 text-[12.5px] leading-relaxed text-slate-600">
+          <p>选中「最快 Ping（忽略间隔）」时，间隔时间仅作为超时使用，不再作为发送间隔，此时 Ping 速度最快。</p>
+          <p>数据量超过 MTU 时数据包会被分段，以太网最大数据量为 1472 字节。</p>
+          <p>抖动、标准差与 P50~P99 百分位基于最近 5000 个成功回包计算，适合长时间巡检。</p>
+          <p>部分 ICMP 模式需要管理员权限，权限不足时程序会给出提示，不会静默失败。</p>
+        </div>
+      </StaticModal>
 
       {/* ============ Permission ============ */}
-      <Modal isOpen={modal === 'permission'} onOpenChange={(o) => !o && setModal(null)} placement="center" backdrop="opaque"
-        classNames={{ base: 'w-[430px] max-w-[92vw]', backdrop: 'bg-slate-900/30' }}>
-        <ModalContent className="rounded-2xl border border-slate-200 bg-white shadow-2xl">
-          <ModalHeader className="flex items-center gap-2 pb-1.5 text-[15px] font-bold text-slate-900">
-            <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-rose-50"><ShieldAlert size={15} className="text-rose-600" /></span>
-            需要管理员权限
-          </ModalHeader>
-          <ModalBody className="gap-2 py-1.5 text-[13px] leading-relaxed text-slate-600">
-            <p>{permissionMsg || 'ICMP 探测需要管理员权限。'}</p>
-            <p className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 font-mono text-[11px] text-slate-500">
-              也可以手动右键程序 → 以管理员身份运行
-            </p>
-          </ModalBody>
-          <ModalFooter className="gap-2 pt-1">
-            <Button size="sm" variant="light" className="h-8 px-4 text-[13px] text-slate-500" onPress={() => setModal(null)}>知道了</Button>
-            <Button size="sm" color="primary" className="h-8 px-4 text-[13px] font-semibold" onPress={() => { setModal(null); relaunchAdmin(); }}>
-              重新以管理员启动
-            </Button>
-          </ModalFooter>
-        </ModalContent>
-      </Modal>
+      <StaticModal open={modal === 'permission'} onClose={() => setModal(null)} width={440}
+        title="需要管理员权限"
+        icon={<span className="flex h-7 w-7 items-center justify-center rounded-lg bg-rose-50"><ShieldAlert size={15} className="text-rose-600" /></span>}
+        footer={<>
+          <button className="h-8 rounded-lg px-4 text-[13px] text-slate-500 hover:bg-slate-100" onClick={() => setModal(null)}>知道了</button>
+          <button className="h-8 rounded-lg bg-blue-600 px-4 text-[13px] font-semibold text-white hover:bg-blue-700" onClick={() => { setModal(null); relaunchAdmin(); }}>
+            重新以管理员启动
+          </button>
+        </>}>
+        <div className="space-y-1.5 text-[12.5px] leading-relaxed text-slate-600">
+          <p>{permissionMsg || 'ICMP 探测需要管理员权限。'}</p>
+          <p className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 font-mono text-[11px] text-slate-500">
+            也可以手动右键程序 → 以管理员身份运行
+          </p>
+        </div>
+      </StaticModal>
 
       {/* ============ About ============ */}
       {/* 关于：不用 HeroUI Modal（它的 presence/measure 在 WebView2 下会闪一帧），
