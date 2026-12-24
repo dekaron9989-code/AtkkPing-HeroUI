@@ -26,6 +26,7 @@ export type BridgeApi = {
   miniToggle: (show: boolean) => void;
   setMini: (host: string, lossText: string, rttText: string) => void;
   testAlert: () => void;
+  lookupIp: (ip: string) => Promise<any>;
 };
 
 declare global {
@@ -41,6 +42,7 @@ function createWebView2Bridge(): BridgeApi | null {
   const listeners = new Set<(p: any) => void>();
   const pending = new Map<string, (r: any) => void>();
   const pendingSession = new Map<string, (r: any) => void>();
+  const pendingGeo = new Map<string, (r: any) => void>();
 
   /* 事件按帧合并：网段 / 批量模式一轮会产生数百条消息，逐条回调会让每个面板
      各自 setState，一帧内重复渲染多次。攒到下一帧统一派发，交给 React 批量更新。 */
@@ -60,6 +62,10 @@ function createWebView2Bridge(): BridgeApi | null {
     if (data.type === 'export' && data.requestId) {
       const done = pending.get(data.requestId);
       if (done) { pending.delete(data.requestId); done(data); return; }
+    }
+    if (data.type === 'geo' && data.requestId) {
+      const done = pendingGeo.get(data.requestId);
+      if (done) { pendingGeo.delete(data.requestId); done(data); return; }
     }
     if (data.type === 'sessionFile' && data.requestId) {
       const done = pendingSession.get(data.requestId);
@@ -138,6 +144,17 @@ function createWebView2Bridge(): BridgeApi | null {
     miniToggle: (show) => { try { sync.MiniToggle(!!show); } catch { } },
     setMini: (host, lossText, rttText) => { try { sync.SetMini(host || '', lossText || '', rttText || ''); } catch { } },
     testAlert: () => { try { sync.TestAlert(); } catch { } },
+    lookupIp: (ip) => new Promise((resolve) => {
+      const fn = (sync as any).LookupIpAsync;
+      if (typeof fn !== 'function') { resolve({ ok: false, error: '当前宿主版本不支持 IP 查询' }); return; }
+      const rid = 'g' + (++seq) + '-' + Date.now().toString(36);
+      pendingGeo.set(rid, resolve);
+      try { fn.call(sync, ip || '', rid); }
+      catch (err: any) { pendingGeo.delete(rid); resolve({ ok: false, error: (err && err.message) || String(err) }); }
+      setTimeout(() => {
+        if (pendingGeo.has(rid)) { pendingGeo.delete(rid); resolve({ ok: false, error: '查询超时，请检查网络' }); }
+      }, 25000);
+    }),
   };
 }
 
@@ -169,4 +186,5 @@ export const atkk: BridgeApi = window.atkk || createWebView2Bridge() || ({
   miniToggle: () => {},
   setMini: () => {},
   testAlert: () => {},
+  lookupIp: async () => ({ ok: false, error: '未检测到宿主运行时' }),
 });

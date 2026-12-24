@@ -116,6 +116,7 @@ namespace AtkkPingHeroUI
         private readonly Dictionary<string, string> ptrCache = new Dictionary<string, string>();
         private readonly object ptrLock = new object();
         private readonly HashSet<string> ptrPending = new HashSet<string>();
+        private readonly object geoLock = new object();
         private DateTime lastAlertAt = DateTime.MinValue;
 
         public PingBridge(MainForm form)
@@ -194,7 +195,7 @@ namespace AtkkPingHeroUI
             catch { return fallback; }
         }
 
-        public string Version() { return "1.4.0"; }
+        public string Version() { return "1.4.1"; }
         /* ---------------- PTR 反查（带缓存 + 400ms 超时，逐跳不卡主线） ---------------- */
         private string PtrOf(string ip)
         {
@@ -287,6 +288,192 @@ namespace AtkkPingHeroUI
                 using (var resp = (System.Net.HttpWebResponse)req.GetResponse()) { }
             }
             catch { }
+        }
+
+        /* ---------------- IP 归属地查询（多源回退） ----------------
+           vore.top 给中文省市区 + 运营商 + ASN；失败再退 ip-api.com；两者都挂时退 ip.sb。
+           查询不阻塞 WebView2 消息泵：后台线程跑，结果用 geo 事件带 requestId 回执。 */
+        private readonly Dictionary<string, Dictionary<string, object>> geoCache = new Dictionary<string, Dictionary<string, object>>();
+
+        private static string HttpGetText(string url, int timeoutMs)
+        {
+            var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+            req.Method = "GET";
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            req.UserAgent = "AtkkPing-HeroUI/1.4.1";
+            req.Accept = "application/json";
+            /* 走系统代理（用户机器上 git/浏览器都是这条），没有代理自然直连 */
+            try
+            {
+                var px = System.Net.WebRequest.DefaultWebProxy;
+                if (px != null) { req.Proxy = px; req.Proxy.Credentials = System.Net.CredentialCache.DefaultCredentials; }
+            }
+            catch { }
+            using (var resp = (System.Net.HttpWebResponse)req.GetResponse())
+            using (var rs = resp.GetResponseStream())
+            using (var sr = new System.IO.StreamReader(rs, Encoding.UTF8))
+                return sr.ReadToEnd();
+        }
+
+        public void LookupIpAsync(string ip, string requestId)
+        {
+            string want = (ip ?? "").Trim();
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                Dictionary<string, object> res;
+                try
+                {
+                    res = LookupIpSync(want);
+                }
+                catch (Exception ex)
+                {
+                    res = new Dictionary<string, object> { { "ok", false }, { "error", ex.Message } };
+                }
+                res["requestId"] = requestId;
+                Emit("geo", res);
+            });
+        }
+
+        private Dictionary<string, object> LookupIpSync(string want)
+        {
+            if (want.Length > 0)
+            {
+                lock (geoLock)
+                {
+                    Dictionary<string, object> hit;
+                    if (geoCache.TryGetValue(want, out hit)) return new Dictionary<string, object>(hit);
+                }
+            }
+
+            var errors = new List<string>();
+
+            /* 1) vore.top：中文地区 + ASN，无参数时返回本机公网 IP */
+            try
+            {
+                string url = want.Length > 0
+                    ? "https://api.vore.top/api/IPdata?ip=" + Uri.EscapeDataString(want)
+                    : "https://api.vore.top/api/IPdata";
+                var raw = HttpGetText(url, 7000);
+                var o = json.Deserialize<Dictionary<string, object>>(raw);
+                var ipdata = GetObj(o, "ipdata");
+                var detail = GetObj(o, "detail");
+                var ipinfo = GetObj(o, "ipinfo");
+                string own = GetStr(ipinfo, "text", "");
+                if (ipdata.Count > 0 || detail.Count > 0)
+                {
+                    var r = new Dictionary<string, object>
+                    {
+                        { "ok", true },
+                        { "ip", own.Length > 0 ? own : want },
+                        { "version", GetStr(ipinfo, "type", "") },
+                        { "cnip", GetBool(ipinfo, "cnip", false) },
+                        { "country", GetStr(detail, "country", "中国") },
+                        { "province", GetStr(detail, "state", GetStr(ipdata, "info1", "")) },
+                        { "city", GetStr(detail, "city", GetStr(ipdata, "info2", "")) },
+                        { "district", GetStr(ipdata, "info3", GetStr(detail, "district", "")) },
+                        { "isp", GetStr(detail, "isp", GetStr(ipdata, "isp", "")) },
+                        { "org", GetStr(detail, "org", "") },
+                        { "asn", GetStr(detail, "asn", "") },
+                        { "lat", GetStr(detail, "latitude", "") },
+                        { "lon", GetStr(detail, "longitude", "") },
+                        { "timezone", GetStr(detail, "time_zone", "") },
+                        { "conn", GetStr(detail, "connection_type", "") },
+                        { "source", "vore.top" }
+                    };
+                    CacheGeo(want, own, r);
+                    return r;
+                }
+                errors.Add("vore.top 无数据");
+            }
+            catch (Exception ex) { errors.Add("vore.top: " + ex.Message); }
+
+            /* 2) ip-api.com（中文返回，http 免费接口，带 ASN） */
+            try
+            {
+                string url = want.Length > 0
+                    ? "http://ip-api.com/json/" + Uri.EscapeDataString(want) + "?lang=zh-CN&fields=status,message,country,regionName,city,isp,org,as,lat,lon,timezone,query"
+                    : "http://ip-api.com/json/?lang=zh-CN&fields=status,message,country,regionName,city,isp,org,as,lat,lon,timezone,query";
+                var o = json.Deserialize<Dictionary<string, object>>(HttpGetText(url, 7000));
+                if (GetStr(o, "status", "") == "success")
+                {
+                    string asField = GetStr(o, "as", "");
+                    var r = new Dictionary<string, object>
+                    {
+                        { "ok", true },
+                        { "ip", GetStr(o, "query", want) },
+                        { "version", "" },
+                        { "cnip", false },
+                        { "country", GetStr(o, "country", "") },
+                        { "province", GetStr(o, "regionName", "") },
+                        { "city", GetStr(o, "city", "") },
+                        { "district", "" },
+                        { "isp", GetStr(o, "isp", "") },
+                        { "org", GetStr(o, "org", "") },
+                        { "asn", asField.Length > 0 ? asField.Split(' ')[0] : "" },
+                        { "lat", GetStr(o, "lat", "") },
+                        { "lon", GetStr(o, "lon", "") },
+                        { "timezone", GetStr(o, "timezone", "") },
+                        { "conn", "" },
+                        { "source", "ip-api.com" }
+                    };
+                    CacheGeo(want, GetStr(o, "query", ""), r);
+                    return r;
+                }
+                errors.Add("ip-api: " + GetStr(o, "message", "无结果"));
+            }
+            catch (Exception ex) { errors.Add("ip-api: " + ex.Message); }
+
+            /* 3) ip.sb 兜底（英文，给 ASN） */
+            try
+            {
+                string url = want.Length > 0
+                    ? "https://api.ip.sb/geoip/" + Uri.EscapeDataString(want)
+                    : "https://api.ip.sb/geoip";
+                var o = json.Deserialize<Dictionary<string, object>>(HttpGetText(url, 7000));
+                if (o != null && o.ContainsKey("ip"))
+                {
+                    var r = new Dictionary<string, object>
+                    {
+                        { "ok", true },
+                        { "ip", GetStr(o, "ip", want) },
+                        { "version", "" },
+                        { "cnip", false },
+                        { "country", GetStr(o, "country", "") },
+                        { "province", GetStr(o, "region", "") },
+                        { "city", GetStr(o, "city", "") },
+                        { "district", "" },
+                        { "isp", GetStr(o, "isp", GetStr(o, "organization", "")) },
+                        { "org", GetStr(o, "organization", "") },
+                        { "asn", GetStr(o, "asn", "").Length > 0 ? "AS" + GetStr(o, "asn", "") : "" },
+                        { "lat", GetStr(o, "latitude", "") },
+                        { "lon", GetStr(o, "longitude", "") },
+                        { "timezone", "" },
+                        { "conn", "" },
+                        { "source", "ip.sb" }
+                    };
+                    CacheGeo(want, GetStr(o, "ip", ""), r);
+                    return r;
+                }
+                errors.Add("ip.sb 无数据");
+            }
+            catch (Exception ex) { errors.Add("ip.sb: " + ex.Message); }
+
+            return new Dictionary<string, object>
+            {
+                { "ok", false },
+                { "error", "查询失败：" + string.Join("；", errors.ToArray()) }
+            };
+        }
+
+        private void CacheGeo(string want, string resolved, Dictionary<string, object> r)
+        {
+            lock (geoLock)
+            {
+                if (want.Length > 0) geoCache[want] = new Dictionary<string, object>(r);
+                if (!string.IsNullOrEmpty(resolved)) geoCache[resolved] = new Dictionary<string, object>(r);
+                if (geoCache.Count > 500) geoCache.Clear();
+            }
         }
 
         /* ---------------- 路径 MTU 探测（DF + 二分） ---------------- */

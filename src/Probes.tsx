@@ -120,6 +120,38 @@ function ProbeAction({ running, onStart, onStop }: { running: boolean; onStart: 
 }
 
 /* ======================= TCP Ping ======================= */
+/* TCP / HTTP 端口：自由输入 1-65535。数字输入框清空再输会先变成 0（"0" + "6" = "06"），
+   这里用文本态自己管：只收数字、最多 5 位，失焦或回车时夹到 1-65535。 */
+const COMMON_PORTS = [80, 443, 22, 3389, 3306, 8080];
+function PortInput({ value, onChange }: { value: number; onChange: (n: number) => void }) {
+  const [text, setText] = useState(value ? String(value) : '');
+  useEffect(() => { setText(value ? String(value) : ''); }, [value]);
+  const commit = () => {
+    const digits = text.replace(/\D/g, '').slice(0, 5);
+    if (!digits) { setText(''); onChange(0); return; }
+    const n = Math.min(65535, Math.max(1, Number(digits)));
+    setText(String(n));
+    onChange(n);
+  };
+  return (
+    <div className="flex flex-col gap-1">
+      <Input size="sm" value={text} inputMode="numeric" placeholder="1-65535"
+        onValueChange={(v) => { const d = v.replace(/\D/g, '').slice(0, 5); setText(d); if (d) onChange(Math.min(65535, Number(d))); }}
+        onBlur={commit}
+        onKeyDown={(e) => { if (e.key === 'Enter') commit(); }}
+        classNames={{ ...inputCls, inputWrapper: `${inputCls.inputWrapper} w-full !px-2`, input: `${inputCls.input} text-center` }} />
+      <div className="flex flex-wrap gap-1">
+        {COMMON_PORTS.map((pt) => (
+          <button key={pt} onClick={() => { setText(String(pt)); onChange(pt); }}
+            className={`rounded border px-1 py-[1px] font-mono text-[10px] ${value === pt ? 'border-blue-300 bg-blue-50 text-blue-600' : 'border-slate-200 bg-white text-slate-500 hover:border-blue-300 hover:text-blue-600'}`}>
+            {pt}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 export function TcpPanel({ ifaces }: { ifaces: Iface[] }) {
   const [host, setHost] = useState('127.0.0.1');
   const [port, setPort] = useState(80);
@@ -129,14 +161,14 @@ export function TcpPanel({ ifaces }: { ifaces: Iface[] }) {
   const [forever, setForever] = useState(false);
   const [sourceIp, setSourceIp] = useState('');
   const { lines, setLines, stats, running, start, stop } = useProbe();
-  const go = () => start({ mode: 'tcp', host: host.trim(), port, interval, timeout: Math.max(timeout, 100), count: forever ? 1 : count, forever, sourceIp });
+  const go = () => { if (!(port >= 1 && port <= 65535)) { addToast({ title: '端口需在 1 ~ 65535 之间', color: 'warning', timeout: 2200 }); return; } start({ mode: 'tcp', host: host.trim(), port, interval, timeout: Math.max(timeout, 100), count: forever ? 1 : count, forever, sourceIp }); };
   return (
     <div className="flex h-[calc(100vh-48px)] min-h-0 gap-3 p-3">
       <aside className={`${cardCls} flex w-[330px] shrink-0 flex-col gap-3 p-4`}>
         <div className="section-caption"><Server size={14} /> TCP 端口连通探测</div>
         <div><Label>目标主机</Label><Input size="sm" value={host} onValueChange={setHost} placeholder="IP 或域名，如 example.com" startContent={<Globe size={15} className="text-blue-500" />} classNames={{ inputWrapper: `${inputCls.inputWrapper} h-9 min-h-9 !px-3`, input: 'font-mono !text-[13px] !text-slate-800' }} /></div>
         <div className="grid grid-cols-2 gap-3">
-          <div><Label>TCP 端口</Label><Num value={port} onChange={setPort} min={1} max={65535} w="w-full" /></div>
+          <div><Label>TCP 端口（1-65535）</Label><PortInput value={port} onChange={setPort} /></div>
           <div><Label>探测间隔</Label><Num value={interval} onChange={setInterval_} min={50} max={60000} w="w-full" suffix="ms" /></div>
           <div><Label>连接超时</Label><Num value={timeout} onChange={setTimeout_} min={100} max={60000} w="w-full" suffix="ms" /></div>
           <div><Label>探测次数{forever ? '（永远）' : ''}</Label><Num value={count} onChange={setCount} min={1} max={999999} w="w-full" /></div>
@@ -276,7 +308,7 @@ export function HttpPanel({ ifaces }: { ifaces: Iface[] }) {
         </div>
         <div><Label>目标主机 / 域名</Label><Input size="sm" value={host} onValueChange={setHost} placeholder="example.com" classNames={{ inputWrapper: `${inputCls.inputWrapper} h-9 min-h-9 !px-3`, input: 'font-mono !text-[13px] !text-slate-800' }} /></div>
         <div className="grid grid-cols-2 gap-3">
-          <div><Label>端口</Label><Num value={port} onChange={setPort} min={1} max={65535} w="w-full" /></div>
+          <div><Label>端口（1-65535）</Label><PortInput value={port} onChange={setPort} /></div>
           <div><Label>路径 / Path</Label><Input size="sm" value={path} onValueChange={setPath} classNames={{ ...inputCls, inputWrapper: `${inputCls.inputWrapper} w-full` }} /></div>
           <div><Label>探测间隔</Label><Num value={interval} onChange={setInterval_} min={50} max={60000} w="w-full" suffix="ms" /></div>
           <div><Label>超时</Label><Num value={timeout} onChange={setTimeout_} min={300} max={60000} w="w-full" suffix="ms" /></div>
@@ -315,7 +347,7 @@ function mtrTable(list: Hop[], meta: { host: string; target: string; cycle: numb
     + `\n\n# ATKKPING ${meta.host} → ${meta.target} 轮次 ${meta.cycle} 导出 ${new Date().toLocaleString('zh-CN')}`;
 }
 
-export function MtrPanel() {
+export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } = {}) {
   const [host, setHost] = useState('223.5.5.5');
   const [maxHops, setMaxHops] = useState(30);
   const [timeout, setTimeout_] = useState(1000);
@@ -493,7 +525,12 @@ export function MtrPanel() {
                       <tr key={h.hop} className={`bg-slate-50/70 ${h.changed ? 'outline outline-1 outline-amber-300' : ''}`}>
                         <td className="rounded-l-lg py-1.5 pl-2"><span className={`inline-flex h-6 w-6 items-center justify-center rounded-full text-[11px] font-bold text-white ${dot}`}>{h.hop}</span></td>
                         <td className="truncate font-mono text-[11.5px] text-slate-600" title={h.name || ''}>{h.name || <span className="text-slate-300">???</span>}</td>
-                        <td className="font-mono text-[11.5px] text-slate-700">{h.address || '* * *'}</td>
+                        <td className="font-mono text-[11.5px] text-slate-700">
+                          {h.address
+                            ? <button className="underline decoration-dotted decoration-slate-300 underline-offset-2 hover:text-blue-600 hover:decoration-blue-400"
+                                title="点击查询该 IP 归属地" onClick={() => onLookupIp && onLookupIp(h.address)}>{h.address}</button>
+                            : '* * *'}
+                        </td>
                         <td><div className="h-2 w-full max-w-[88px] overflow-hidden rounded-full bg-slate-200/70"><div className={`h-full rounded-full ${h.reached ? 'bg-emerald-500' : 'bg-blue-500'}`} style={{ width: `${w}%` }} /></div></td>
                         <td className="text-right font-mono text-slate-700">{h.last !== null ? `${h.last}` : '--'}</td>
                         <td className="text-right font-mono text-slate-600">{h.avg !== null ? h.avg.toFixed(1) : '--'}</td>

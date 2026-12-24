@@ -7,12 +7,13 @@ import {
 } from '@heroui/react';
 import {
   Activity, AlertTriangle, ArrowUpRight, ChevronDown, Copy, Database, Download, FileSpreadsheet,
-  FileText, FolderOpen, Gauge, Info, Maximize2, Minimize2, Minus, Monitor, Play, Radar, RadioTower, RotateCcw, Save,
+  FileText, FolderOpen, Gauge, Globe2, Info, Maximize2, Minimize2, Minus, Monitor, Play, Radar, RadioTower, RotateCcw, Save,
   Send, ShieldAlert, SlidersHorizontal, Sparkles, Square, Terminal, Timer, Trash2, WifiOff, X,
 } from 'lucide-react';
 import { atkk } from './bridge';
 import { TcpPanel, HttpPanel, MtrPanel, BatchPanel, SubnetPanel } from './Probes';
 import { MultiPanel } from './MultiPanel';
+import { IpLookupModal } from './IpLookup';
 import { Timeline } from './Timeline';
 import appIcon from '../assets/icon.png';
 
@@ -272,6 +273,7 @@ export default function App() {
   const ctxRef = useRef<HTMLDivElement>(null);
   const [mode, setMode] = useState<'icmp' | 'tcp' | 'http' | 'mtr' | 'batch' | 'subnet' | 'multi'>('icmp');
   const [miniOn, setMiniOn] = useState(false);
+  const [ipLookup, setIpLookup] = useState<{ open: boolean; ip: string }>({ open: false, ip: '' });
   const [ifaces, setIfaces] = useState<{ name: string; description: string; ip: string }[]>([]);
   const [gateway, setGateway] = useState('192.168.1.1');
   const lineId = useRef(0);
@@ -399,6 +401,7 @@ export default function App() {
           .then((r) => addToast({ title: r.ok ? '已导出 TXT' : r.canceled ? '已取消' : '导出失败', description: r.ok ? r.path : r.error, color: r.ok ? 'success' : 'danger', timeout: 2600 }));
         return;
       }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'i') { e.preventDefault(); setIpLookup({ open: true, ip: '' }); return; }
       if (e.key === 'F1') { e.preventDefault(); setModal('about'); }
     };
     window.addEventListener('keydown', onKey);
@@ -615,6 +618,9 @@ export default function App() {
               </button>
             ))}
           </div>
+          <button className="win-btn" onClick={() => setIpLookup({ open: true, ip: config.host.trim() })} title="IP 归属地查询 (Ctrl+I)">
+            <Globe2 size={16} />
+          </button>
           <button className="win-btn" onClick={() => { const next = !miniOn; setMiniOn(next); atkk.miniToggle(next); }} title={miniOn ? '关闭迷你面板' : '迷你面板（置顶小窗）'}>
             <Monitor size={16} className={miniOn ? 'text-blue-500' : ''} />
           </button>
@@ -628,6 +634,9 @@ export default function App() {
               </DropdownItem>
               <DropdownItem key="loadSession" startContent={<FolderOpen size={15} className="text-emerald-600" />} onPress={handleLoadSession}>
                 <span className="text-[13px] text-slate-700">载入会话(O)...</span>
+              </DropdownItem>
+              <DropdownItem key="ipLookup" startContent={<Globe2 size={15} className="text-sky-500" />} onPress={() => setIpLookup({ open: true, ip: '' })}>
+                <span className="text-[13px] text-slate-700">IP 归属地查询(I)...</span>
               </DropdownItem>
               <DropdownItem key="testAlert" startContent={<AlertTriangle size={15} className="text-amber-500" />} onPress={() => atkk.testAlert()}>
                 <span className="text-[13px] text-slate-700">测试阈值通知</span>
@@ -924,7 +933,7 @@ export default function App() {
           </motion.div>
         </main>
       </div>
-      ) : mode === 'tcp' ? (<TcpPanel ifaces={ifaces} />) : mode === 'http' ? (<HttpPanel ifaces={ifaces} />) : mode === 'mtr' ? (<MtrPanel />) : mode === 'subnet' ? (<SubnetPanel localIp={localIp} />) : mode === 'multi' ? (<MultiPanel />) : (<BatchPanel />)}
+      ) : mode === 'tcp' ? (<TcpPanel ifaces={ifaces} />) : mode === 'http' ? (<HttpPanel ifaces={ifaces} />) : mode === 'mtr' ? (<MtrPanel onLookupIp={(v) => setIpLookup({ open: true, ip: v })} />) : mode === 'subnet' ? (<SubnetPanel localIp={localIp} />) : mode === 'multi' ? (<MultiPanel />) : (<BatchPanel />)}
 
       {/* ============ Context Menu ============ */}
       <AnimatePresence>
@@ -1008,6 +1017,11 @@ export default function App() {
           </ModalFooter>
         </ModalContent>
       </Modal>
+
+      {/* ============ IP 归属地查询 ============ */}
+      <IpLookupModal open={ipLookup.open} initialIp={ipLookup.ip}
+        onClose={() => setIpLookup({ open: false, ip: '' })}
+        onUseAsTarget={(v) => { patch({ host: v }); addToast({ title: '已设为目标主机', description: v, color: 'success', timeout: 1600 }); }} />
 
       {/* ============ Ping Log Modal ============ */}
       <Modal isOpen={modal === 'pingLog'} onOpenChange={(o) => !o && setModal(null)} size="sm" placement="center" backdrop="blur"
