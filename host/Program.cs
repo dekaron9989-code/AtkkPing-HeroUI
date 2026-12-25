@@ -21,6 +21,92 @@ using Microsoft.Web.WebView2.WinForms;
 
 namespace AtkkPingHeroUI
 {
+    /* .NET Framework 4.x 的 ServicePointManager 默认只协商到 TLS1.0，GitHub 早已停用；
+       另外 WebRequest.DefaultWebProxy 在本机解析为空（等于直连），而直连 GitHub 只有几 KB/s。
+       这里补 TLS1.2 + 读 WinINET 代理，并且只对 GitHub 域名走代理，不影响其它网络功能。 */
+    internal sealed class GithubProxy : IWebProxy
+    {
+        private readonly Uri proxy;
+        public GithubProxy(string url) { proxy = new Uri(url); }
+        public ICredentials Credentials { get; set; }
+        public Uri GetProxy(Uri dest)
+        {
+            try
+            {
+                string hst = dest == null ? "" : dest.Host;
+                if (hst.IndexOf("github", StringComparison.OrdinalIgnoreCase) >= 0) return proxy;
+            }
+            catch { }
+            return dest;
+        }
+        public bool IsBypassed(Uri host)
+        {
+            try { return host != null && GetProxy(host) == host; }
+            catch { return true; }
+        }
+    }
+
+    internal static class NetBootstrap
+    {
+        internal static string ProxyServer { get; private set; }
+
+        internal static void EnableModernTls()
+        {
+            try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; }
+            catch { }
+            try { ServicePointManager.Expect100Continue = false; }
+            catch { }
+            try { ServicePointManager.DefaultConnectionLimit = 8; }
+            catch { }
+            ProxyServer = ReadWinInetProxy();
+            if (!string.IsNullOrEmpty(ProxyServer))
+            {
+                try
+                {
+                    var gp = new GithubProxy(ProxyServer);
+                    gp.Credentials = CredentialCache.DefaultCredentials;
+                    WebRequest.DefaultWebProxy = gp;
+                }
+                catch { }
+            }
+        }
+
+        internal static string ReadWinInetProxy()
+        {
+            try
+            {
+                using (var k = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Internet Settings"))
+                {
+                    if (k == null) return "";
+                    object en = k.GetValue("ProxyEnable");
+                    object sv = k.GetValue("ProxyServer");
+                    if (en == null || Convert.ToInt32(en) == 0 || sv == null) return "";
+                    string s = Convert.ToString(sv).Trim();
+                    if (s.Length == 0) return "";
+                    if (s.IndexOf('=') >= 0)
+                    {
+                        string https = "";
+                        foreach (string part in s.Split(';'))
+                        {
+                            int eq = part.IndexOf('=');
+                            if (eq <= 0) continue;
+                            string proto = part.Substring(0, eq).Trim();
+                            string host = part.Substring(eq + 1).Trim();
+                            if (proto.Equals("https", StringComparison.OrdinalIgnoreCase)) { https = host; break; }
+                            if (proto.Equals("http", StringComparison.OrdinalIgnoreCase)) https = host;
+                        }
+                        if (https.Length == 0) return "";
+                        s = https;
+                    }
+                    if (s.IndexOf("://") < 0) s = "http://" + s;
+                    return s;
+                }
+            }
+            catch { return ""; }
+        }
+    }
+
+
     [StructLayout(LayoutKind.Sequential, Pack = 8)]
     public struct IP_OPTION_INFORMATION
     {
@@ -121,6 +207,7 @@ namespace AtkkPingHeroUI
 
         public PingBridge(MainForm form)
         {
+            NetBootstrap.EnableModernTls();
             this.form = form;
         }
 
@@ -708,52 +795,232 @@ namespace AtkkPingHeroUI
             return 0;
         }
 
+        /* 更新链路诊断：写到 %TEMP%\atkk_upd.log，用户反馈「检查更新没反应」时看这里 */
+        private static void UpdLog(string s)
+        {
+            try
+            {
+                string f = Path.Combine(Path.GetTempPath(), "atkk_upd.log");
+                var fi = new FileInfo(f);
+                if (fi.Exists && fi.Length > 262144) fi.Delete();
+                File.AppendAllText(f, DateTime.Now.ToString("MM-dd HH:mm:ss.fff ", CultureInfo.InvariantCulture) + s + "\r\n", new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        /* 前端更新流程打点，和宿主日志落同一个文件，排查“点了没反应”时一眼看出卡在哪 */
+        public void UpdTrace(string msg)
+        {
+            UpdLog("FE " + (msg ?? ""));
+        }
+
+        /* 走 releases/latest 的 302 Location 取 tag：不依赖 api.github.com，
+           避开匿名访问按出口 IP 限流（实测 403 rate limit exceeded）。 */
+        private string HttpHeadLocation(string url, int timeoutMs, out int code)
+        {
+            var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+            req.Method = "HEAD";
+            req.AllowAutoRedirect = false;
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            req.UserAgent = "AtkkPing-HeroUI/" + Version();
+            req.Accept = "*/*";
+            try
+            {
+                var px = System.Net.WebRequest.DefaultWebProxy;
+                if (px != null) { req.Proxy = px; req.Proxy.Credentials = System.Net.CredentialCache.DefaultCredentials; }
+            }
+            catch { }
+            System.Net.HttpWebResponse resp = null;
+            try { resp = (System.Net.HttpWebResponse)req.GetResponse(); }
+            catch (System.Net.WebException wex) { resp = wex.Response as System.Net.HttpWebResponse; if (resp == null) throw; }
+            code = resp == null ? 0 : (int)resp.StatusCode;
+            string loc = resp == null ? "" : (resp.Headers["Location"] ?? "");
+            if (resp != null) resp.Close();
+            return loc;
+        }
+
+        private long HttpContentLength(string url, int timeoutMs)
+        {
+            var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
+            req.Method = "HEAD";
+            req.AllowAutoRedirect = true;
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
+            req.UserAgent = "AtkkPing-HeroUI/" + Version();
+            req.Accept = "*/*";
+            try
+            {
+                var px = System.Net.WebRequest.DefaultWebProxy;
+                if (px != null) { req.Proxy = px; req.Proxy.Credentials = System.Net.CredentialCache.DefaultCredentials; }
+            }
+            catch { }
+            try
+            {
+                using (var resp = (System.Net.HttpWebResponse)req.GetResponse()) return resp.ContentLength;
+            }
+            catch { return 0; }
+        }
+
+        /* 多源并发读 package.json 的 version：文件只有几 KB，比拉 releases/latest 再加 HEAD 快一个数量级，
+           任一源成功就返回，直连被墙时自动吃镜像。 */
+        private string FetchLatestVersion(out string assetUrl, out long assetSize, out string source)
+        {
+            assetUrl = "";
+            assetSize = 0;
+            source = "";
+            string baseRaw = "https://raw.githubusercontent.com/dekaron9989-code/AtkkPing-HeroUI/main/package.json";
+            var urls = new List<string>();
+            urls.Add(baseRaw);
+            foreach (string m in GithubMirrors) urls.Add(m + baseRaw);
+            string bestVer = "";
+            string bestSrc = "";
+            object gate = new object();
+            var threads = new List<Thread>();
+            foreach (string u in urls)
+            {
+                string cur = u;
+                var th = new Thread(delegate()
+                {
+                    try
+                    {
+                        string txt = HttpGetText(cur, 7000);
+                        var d = json.Deserialize<Dictionary<string, object>>(txt);
+                        string v = d != null && d.ContainsKey("version") ? Convert.ToString(d["version"]).Trim().TrimStart('v', 'V') : "";
+                        if (v.Length == 0) return;
+                        lock (gate)
+                        {
+                            if (bestVer.Length == 0) { bestVer = v; bestSrc = cur; }
+                        }
+                    }
+                    catch { }
+                });
+                th.IsBackground = true;
+                th.Start();
+                threads.Add(th);
+            }
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < 8000)
+            {
+                bool got = false;
+                lock (gate) got = bestVer.Length > 0;
+                if (got) break;
+                Thread.Sleep(80);
+            }
+            foreach (var th in threads) { try { th.Join(200); } catch { } }
+            if (bestVer.Length == 0) throw new Exception("所有更新源都没返回版本号");
+            assetUrl = "https://github.com/dekaron9989-code/AtkkPing-HeroUI/releases/download/v" + bestVer + "/AtkkPing-HeroUI.exe";
+            try { source = new Uri(bestSrc).Host; } catch { source = bestSrc; }
+            return bestVer;
+        }
+
+        private string LatestTagViaRedirect(out string assetUrl, out long assetSize)
+        {
+            assetUrl = "";
+            assetSize = 0;
+            int code;
+            string loc = HttpHeadLocation("https://github.com/dekaron9989-code/AtkkPing-HeroUI/releases/latest", 10000, out code);
+            if (code == 404) throw new Exception("仓库还没有发布过 Release。");
+            string tag = "";
+            int slash = loc.LastIndexOf("/tag/", StringComparison.OrdinalIgnoreCase);
+            if (slash >= 0) tag = Uri.UnescapeDataString(loc.Substring(slash + 5)).Trim();
+            if (tag.Length == 0) throw new Exception("拿不到最新版本号（HTTP " + code + "）。");
+            tag = tag.TrimStart('v', 'V');
+            assetUrl = "https://github.com/dekaron9989-code/AtkkPing-HeroUI/releases/download/v" + tag + "/AtkkPing-HeroUI.exe";
+            assetSize = HttpContentLength(assetUrl, 15000);
+            return tag;
+        }
+
+        /* API 兜底：redirect 被拦时再试一次 JSON 接口 */
+        private string LatestTagViaApi(out string assetUrl, out long assetSize, out string pageUrl)
+        {
+            assetUrl = "";
+            assetSize = 0;
+            pageUrl = "https://github.com/dekaron9989-code/AtkkPing-HeroUI/releases";
+            string text = HttpGetText("https://api.github.com/repos/dekaron9989-code/AtkkPing-HeroUI/releases/latest", 8000);
+            var o = json.Deserialize<Dictionary<string, object>>(text);
+            string tag = GetStr(o, "tag_name", "").TrimStart('v', 'V');
+            if (tag.Length == 0) throw new Exception("API 没有返回 tag_name。");
+            string html = GetStr(o, "html_url", pageUrl);
+            if (html.Length > 0) pageUrl = html;
+            object rawAssets = null;
+            if (o != null) o.TryGetValue("assets", out rawAssets);
+            var list = rawAssets as System.Collections.IEnumerable;
+            if (list != null && !(rawAssets is string))
+            {
+                foreach (var item in list)
+                {
+                    var d = item as Dictionary<string, object>;
+                    if (d == null) continue;
+                    string nm = GetStr(d, "name", "");
+                    if (!nm.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) continue;
+                    string u2 = GetStr(d, "browser_download_url", "");
+                    if (u2.Length == 0) continue;
+                    assetUrl = u2;
+                    long sz;
+                    if (long.TryParse(GetStr(d, "size", "0"), out sz)) assetSize = sz;
+                    if (string.Equals(nm, "AtkkPing-HeroUI.exe", StringComparison.OrdinalIgnoreCase)) break;
+                }
+            }
+            return tag;
+        }
+
         public void CheckUpdateAsync(string requestId)
         {
             string rid = requestId == null ? "" : requestId;
             Thread t = new Thread(delegate()
             {
                 var res = new Dictionary<string, object> { { "requestId", rid }, { "current", Version() } };
+                string tag = "", assetUrl = "", source = "";
+                long assetSize = 0, assetLen = 0;
+                var errors = new List<string>();
                 try
                 {
-                    string text = HttpGetText("https://api.github.com/repos/dekaron9989-code/AtkkPing-HeroUI/releases/latest", 8000);
-                    var o = json.Deserialize<Dictionary<string, object>>(text);
-                    string tag = GetStr(o, "tag_name", "").TrimStart('v', 'V');
-                    string url = GetStr(o, "html_url", "https://github.com/dekaron9989-code/AtkkPing-HeroUI/releases");
-                    /* Release 里挑 exe 资产：优先同名单文件，否则取第一个 .exe */
-                    string assetUrl = "";
-                    long assetSize = 0;
-                    object rawAssets = null;
-                    if (o != null) o.TryGetValue("assets", out rawAssets);
-                    var list = rawAssets as System.Collections.IEnumerable;
-                    if (list != null && !(rawAssets is string))
+                    tag = FetchLatestVersion(out assetUrl, out assetSize, out source);
+                }
+                catch (Exception ex0)
+                {
+                    errors.Add("版本文件 " + ex0.Message);
+                    try
                     {
-                        foreach (var item in list)
+                        tag = LatestTagViaRedirect(out assetUrl, out assetSize);
+                        source = "releases/latest";
+                    }
+                    catch (Exception ex1)
+                    {
+                        errors.Add("latest 重定向 " + ex1.Message);
+                        try
                         {
-                            var d = item as Dictionary<string, object>;
-                            if (d == null) continue;
-                            string nm = GetStr(d, "name", "");
-                            if (!nm.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) continue;
-                            string u2 = GetStr(d, "browser_download_url", "");
-                            if (u2.Length == 0) continue;
-                            assetUrl = u2;
-                            long sz;
-                            if (long.TryParse(GetStr(d, "size", "0"), out sz)) assetSize = sz;
-                            if (string.Equals(nm, "AtkkPing-HeroUI.exe", StringComparison.OrdinalIgnoreCase)) break;
+                            string pageUrl;
+                            tag = LatestTagViaApi(out assetUrl, out assetSize, out pageUrl);
+                            res["url"] = pageUrl;
+                            source = "api";
+                        }
+                        catch (Exception ex2)
+                        {
+                            errors.Add("GitHub API " + ex2.Message);
+                            res["ok"] = false;
+                            res["error"] = string.Join("；", errors.ToArray());
+                            UpdLog("check FAIL " + res["error"]);
+                            Emit("update", res);
+                            return;
                         }
                     }
-                    res["ok"] = true;
-                    res["latest"] = tag;
-                    res["url"] = url;
-                    res["hasNew"] = CompareVersion(tag, Version()) > 0;
-                    res["asset"] = assetUrl;
-                    res["assetSize"] = assetSize;
                 }
-                catch (Exception ex)
+                if (assetUrl.Length == 0)
                 {
-                    res["ok"] = false;
-                    res["error"] = ex.Message;
+                    /* 资产名被改过时，按 tag 拼默认地址，HEAD 一次确认存在 */
+                    assetUrl = "https://github.com/dekaron9989-code/AtkkPing-HeroUI/releases/download/v" + tag + "/AtkkPing-HeroUI.exe";
                 }
+                assetLen = assetSize;
+                res["ok"] = true;
+                res["latest"] = tag;
+                if (!res.ContainsKey("url")) res["url"] = "https://github.com/dekaron9989-code/AtkkPing-HeroUI/releases/tag/v" + tag;
+                res["hasNew"] = CompareVersion(tag, Version()) > 0;
+                res["asset"] = assetUrl;
+                res["assetSize"] = assetLen;
+                res["source"] = source;
+                UpdLog("check ok tag=" + tag + " hasNew=" + res["hasNew"] + " size=" + assetLen + " via " + source);
                 Emit("update", res);
             });
             t.IsBackground = true;
@@ -761,6 +1028,133 @@ namespace AtkkPingHeroUI
         }
 
         /* 下载新版 exe 到 %TEMP%，下载进度用 updateProgress 事件推给前端 */
+        /* 国内直连 GitHub 常常只有几 KB/s。这里准备多个下载源（系统代理 / 公共镜像 / 直连），
+           先并发读 64KB 测速，再按速度从快到慢依次尝试，任意一个成功即用。 */
+        private static readonly string[] GithubMirrors = new string[]
+        {
+            "https://gh-proxy.com/",
+            "https://proxy.v2gh.com/",
+            "https://ghproxy.net/",
+            "https://ghfast.top/",
+            "https://99z.top/",
+            "https://proxy.api.030101.xyz/",
+        };
+
+        private sealed class UpdateSource
+        {
+            public string Name;
+            public string Url;
+            public long Speed;
+        }
+
+        private List<UpdateSource> BuildUpdateSources(string assetUrl)
+        {
+            var list = new List<UpdateSource>();
+            string px = NetBootstrap.ProxyServer;
+            list.Add(new UpdateSource
+            {
+                Name = string.IsNullOrEmpty(px) ? "直连 GitHub" : "系统代理",
+                Url = assetUrl,
+                Speed = 0
+            });
+            foreach (string m in GithubMirrors)
+            {
+                string hostName = m;
+                try { hostName = new Uri(m).Host; } catch { }
+                list.Add(new UpdateSource { Name = hostName, Url = m + assetUrl, Speed = 0 });
+            }
+            return list;
+        }
+
+        /* 读最多 64KB 估算速度（字节/秒），失败返回 0 */
+        private long ProbeSourceSpeed(UpdateSource s, int budgetMs)
+        {
+            var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(s.Url);
+            req.Method = "GET";
+            req.Timeout = budgetMs;
+            req.ReadWriteTimeout = budgetMs;
+            req.UserAgent = "AtkkPing-HeroUI/" + Version();
+            req.Accept = "*/*";
+            try
+            {
+                var px = System.Net.WebRequest.DefaultWebProxy;
+                if (px != null) req.Proxy = px;
+            }
+            catch { }
+            try { req.AddRange(0, 65535); } catch { }
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            long got = 0;
+            try
+            {
+                using (var resp = (System.Net.HttpWebResponse)req.GetResponse())
+                using (var rs = resp.GetResponseStream())
+                {
+                    byte[] buf = new byte[16384];
+                    while (sw.ElapsedMilliseconds < budgetMs)
+                    {
+                        int n = rs.Read(buf, 0, buf.Length);
+                        if (n <= 0) break;
+                        got += n;
+                        if (got >= 65536) break;
+                    }
+                }
+            }
+            catch { }
+            if (got < 4096) return 0;
+            long ms = sw.ElapsedMilliseconds < 1 ? 1 : sw.ElapsedMilliseconds;
+            return got * 1000L / ms;
+        }
+
+        private void DownloadOneSource(UpdateSource s, string file, string rid, long expectedSize)
+        {
+            var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(s.Url);
+            req.Method = "GET";
+            req.Timeout = 20000;
+            req.ReadWriteTimeout = 20000;
+            req.UserAgent = "AtkkPing-HeroUI/" + Version();
+            req.Accept = "*/*";
+            try
+            {
+                var px = System.Net.WebRequest.DefaultWebProxy;
+                if (px != null) req.Proxy = px;
+            }
+            catch { }
+
+            using (var resp = (System.Net.HttpWebResponse)req.GetResponse())
+            using (var rs = resp.GetResponseStream())
+            using (var fs = new FileStream(file, FileMode.Create, FileAccess.Write, FileShare.None))
+            {
+                long total = resp.ContentLength;
+                if (total <= 0) total = expectedSize;
+                long got = 0;
+                int lastStep = -1;
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                byte[] buf = new byte[81920];
+                int n;
+                while ((n = rs.Read(buf, 0, buf.Length)) > 0)
+                {
+                    fs.Write(buf, 0, n);
+                    got += n;
+                    if (total > 0)
+                    {
+                        int pct = (int)(got * 100L / total);
+                        if (pct / 4 != lastStep)
+                        {
+                            lastStep = pct / 4;
+                            long spd = sw.ElapsedMilliseconds < 1 ? 0 : got * 1000L / sw.ElapsedMilliseconds;
+                            Emit("updateProgress", new Dictionary<string, object>
+                            {
+                                { "requestId", rid }, { "pct", pct }, { "got", got }, { "total", total },
+                                { "speed", spd }, { "src", s.Name }
+                            });
+                        }
+                    }
+                }
+                if (resp.ContentLength > 0 && got < resp.ContentLength)
+                    throw new Exception("连接提前结束（" + got + "/" + resp.ContentLength + "）");
+            }
+        }
+
         public void DownloadUpdateAsync(string url, string requestId)
         {
             string rid = requestId == null ? "" : requestId;
@@ -773,48 +1167,63 @@ namespace AtkkPingHeroUI
                     if (target.Length == 0) throw new Exception("这个版本没提供 exe 资产，请到 Releases 页面手动下载。");
                     string dir = Path.Combine(Path.GetTempPath(), "AtkkPingHeroUI_update");
                     Directory.CreateDirectory(dir);
-                    string file = Path.Combine(dir, "AtkkPing-HeroUI.new.exe");
-                    if (File.Exists(file)) File.Delete(file);
-
-                    var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(target);
-                    req.Method = "GET";
-                    req.Timeout = 20000;
-                    req.ReadWriteTimeout = 60000;
-                    req.UserAgent = "AtkkPing-HeroUI/" + Version();
-                    req.Accept = "*/*";
+                    string file = Path.Combine(dir, "AtkkPing-HeroUI-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + ".new.exe");
+                    UpdLog("download start " + target + " -> " + file);
                     try
                     {
-                        var px = System.Net.WebRequest.DefaultWebProxy;
-                        if (px != null) { req.Proxy = px; req.Proxy.Credentials = System.Net.CredentialCache.DefaultCredentials; }
+                        foreach (string old in Directory.GetFiles(dir, "*.new.exe"))
+                        {
+                            if (string.Equals(old, file, StringComparison.OrdinalIgnoreCase)) continue;
+                            try { File.Delete(old); } catch { }
+                        }
                     }
                     catch { }
 
-                    using (var resp = (System.Net.HttpWebResponse)req.GetResponse())
-                    using (var rs = resp.GetResponseStream())
-                    using (var fs = new FileStream(file, FileMode.Create, FileAccess.Write, FileShare.None))
+                    long expected = 0;
+                    var sources = BuildUpdateSources(target);
+                    var probes = new List<Thread>();
+                    foreach (var s in sources)
                     {
-                        long total = resp.ContentLength;
-                        long got = 0;
-                        int lastStep = -1;
-                        byte[] buf = new byte[81920];
-                        int n;
-                        while ((n = rs.Read(buf, 0, buf.Length)) > 0)
+                        var cur = s;
+                        var th = new Thread(delegate()
                         {
-                            fs.Write(buf, 0, n);
-                            got += n;
-                            if (total > 0)
-                            {
-                                int pct = (int)(got * 100L / total);
-                                if (pct / 4 != lastStep)
-                                {
-                                    lastStep = pct / 4;
-                                    Emit("updateProgress", new Dictionary<string, object> { { "requestId", rid }, { "pct", pct }, { "got", got }, { "total", total } });
-                                }
-                            }
+                            try { cur.Speed = ProbeSourceSpeed(cur, 4000); } catch { }
+                        });
+                        th.IsBackground = true;
+                        th.Start();
+                        probes.Add(th);
+                    }
+                    foreach (var th in probes) { try { th.Join(6000); } catch { } }
+                    sources.Sort(delegate(UpdateSource a, UpdateSource b) { return b.Speed.CompareTo(a.Speed); });
+                    var names = new List<string>();
+                    foreach (var s in sources) names.Add(s.Name + "=" + (s.Speed / 1024) + "KB/s");
+                    UpdLog("sources " + string.Join(" | ", names.ToArray()));
+
+                    string lastErr = "";
+                    bool done = false;
+                    foreach (var s in sources)
+                    {
+                        try
+                        {
+                            UpdLog("try source " + s.Name);
+                            DownloadOneSource(s, file, rid, expected);
+                            long got = new FileInfo(file).Length;
+                            if (got < 1000000L) throw new Exception("只下到 " + got + " 字节，源可能被截断");
+                            res["source"] = s.Name;
+                            done = true;
+                            break;
+                        }
+                        catch (Exception ex)
+                        {
+                            lastErr = s.Name + "：" + ex.Message;
+                            UpdLog("source fail " + lastErr);
+                            try { if (File.Exists(file)) File.Delete(file); } catch { }
+                            Emit("updateRetry", new Dictionary<string, object> { { "requestId", rid }, { "from", s.Name }, { "error", ex.Message } });
                         }
                     }
+                    if (!done) throw new Exception("所有下载源都失败了（" + lastErr + "）");
                     long len = new FileInfo(file).Length;
-                    if (len < 200000L) throw new Exception("下载到的文件不完整（" + len + " 字节），请重试或到 Releases 手动下载。");
+                    UpdLog("download wrote " + len + " via " + Convert.ToString(res["source"]));
                     res["ok"] = true;
                     res["file"] = file;
                     res["size"] = len;
@@ -823,6 +1232,7 @@ namespace AtkkPingHeroUI
                 {
                     res["ok"] = false;
                     res["error"] = ex.Message;
+                    UpdLog("download FAIL " + ex.Message);
                 }
                 Emit("update", res);
             });
@@ -840,6 +1250,7 @@ namespace AtkkPingHeroUI
                 string src = (file ?? "").Trim();
                 if (src.Length == 0 || !File.Exists(src)) throw new Exception("更新包不存在，请重新检查更新");
 
+                UpdLog("apply " + src + " -> " + cur);
                 string bat = Path.Combine(Path.GetTempPath(), "atkk_update_" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".cmd");
                 var sb = new StringBuilder();
                 sb.AppendLine("@echo off");
@@ -3764,6 +4175,7 @@ namespace AtkkPingHeroUI
 
         private static void Main(string[] args)
         {
+            NetBootstrap.EnableModernTls();
             if (args.Length > 0 && (args[0] == "--cli" || args[0] == "-cli" || args[0] == "/cli"))
             {
                 Environment.Exit(RunCli(args));

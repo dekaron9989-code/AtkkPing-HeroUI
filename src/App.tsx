@@ -324,7 +324,7 @@ export default function App() {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const updBusy = useRef(false);
-  const [upd, setUpd] = useState<{ phase: 'check' | 'down' | 'apply' | 'err'; pct: number; ver: string; msg?: string } | null>(null);
+  const [upd, setUpd] = useState<{ phase: 'check' | 'down' | 'apply' | 'err'; pct: number; ver: string; msg?: string; speed?: number; src?: string } | null>(null);
   const [localIp, setLocalIp] = useState('127.0.0.1');
   const [version, setVersion] = useState('1.3.3');
   const [logPath, setLogPath] = useState('');
@@ -446,7 +446,11 @@ export default function App() {
         setStatus(ev.status);
         if (ev.logPath) setLogPath(ev.logPath);
       } else if (ev.type === 'updateProgress') {
-        setUpd((u) => (u && u.phase === 'down' ? { ...u, pct: Number(ev.pct) || 0 } : u));
+        setUpd((u) => (u && u.phase === 'down'
+          ? { ...u, pct: Number(ev.pct) || 0, speed: Number(ev.speed) || u.speed, src: ev.src ? String(ev.src) : u.src }
+          : u));
+      } else if (ev.type === 'updateRetry') {
+        setUpd((u) => (u && u.phase === 'down' ? { ...u, pct: 0, src: `${String(ev.from || '')} 失败，正在换源` } : u));
       } else if (ev.type === 'updateError') {
         setUpd({ phase: 'err', pct: 0, ver: '', msg: String(ev.error || '更新失败') });
         updBusy.current = false;
@@ -763,8 +767,10 @@ export default function App() {
     if (updBusy.current) return;
     updBusy.current = true;
     setUpd({ phase: 'check', pct: 0, ver: '' });
+    atkk.updTrace('start');
 
     const r = await atkk.checkUpdate();
+    atkk.updTrace(`check ok=${r.ok} cur=${r.current} latest=${r.latest} hasNew=${r.hasNew} asset=${r.asset ? 'yes' : 'no'} err=${r.error || ''}`);
     if (!r.ok) {
       updBusy.current = false;
       setUpd({ phase: 'err', pct: 0, ver: '', msg: r.error || '请求 GitHub 失败（可能被网络或代理拦截）' });
@@ -784,6 +790,7 @@ export default function App() {
 
     setUpd({ phase: 'down', pct: 0, ver: r.latest || '' });
     const d = await atkk.downloadUpdate(r.asset);
+    atkk.updTrace(`download ok=${d.ok} file=${d.file || ''} size=${d.size || 0} err=${d.error || ''}`);
     if (!d.ok || !d.file) {
       updBusy.current = false;
       setUpd({ phase: 'err', pct: 0, ver: r.latest || '', msg: d.error || '下载失败' });
@@ -925,8 +932,10 @@ export default function App() {
     ['其它', cats.other, 'text-slate-600 border-slate-200 bg-slate-50'],
   ];
 
+  const updSpeed = upd && upd.speed && upd.speed > 0 ? ` · ${Math.max(1, Math.round(upd.speed / 1024))} KB/s` : '';
+  const updSrc = upd && upd.src ? ` · ${upd.src}` : '';
   const updText = !upd ? '' : upd.phase === 'check' ? '正在检查更新…'
-    : upd.phase === 'down' ? `正在下载 v${upd.ver}${upd.pct > 0 ? '  ' + upd.pct + '%' : ''}`
+    : upd.phase === 'down' ? `正在下载 v${upd.ver}${upd.pct > 0 ? '  ' + upd.pct + '%' : ''}${updSpeed}${updSrc}`
       : upd.phase === 'apply' ? '下载完成，正在替换并重启…' : '更新失败';
 
   return (

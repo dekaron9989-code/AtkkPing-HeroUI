@@ -32,6 +32,7 @@ export type BridgeApi = {
   checkUpdate: () => Promise<{ ok: boolean; current?: string; latest?: string; hasNew?: boolean; url?: string; asset?: string; assetSize?: number; error?: string }>;
   downloadUpdate: (url: string) => Promise<{ ok: boolean; file?: string; size?: number; error?: string }>;
   applyUpdate: (file: string) => void;
+  updTrace: (msg: string) => void;
 };
 
 declare global {
@@ -168,6 +169,7 @@ function createWebView2Bridge(): BridgeApi | null {
       }, 300000);
     }),
     applyUpdate: (file) => { const fn = (sync as any).ApplyUpdate; if (typeof fn === 'function') fn.call(sync, file); },
+    updTrace: (msg) => { try { const fn = (sync as any).UpdTrace; if (typeof fn === 'function') fn.call(sync, msg); } catch { } },
     checkUpdate: () => new Promise((resolve) => {
       const fn = (sync as any).CheckUpdateAsync;
       if (typeof fn !== 'function') { resolve({ ok: false, error: '当前宿主版本不支持版本检查' }); return; }
@@ -177,7 +179,7 @@ function createWebView2Bridge(): BridgeApi | null {
       catch (err: any) { pendingMisc.delete(rid); resolve({ ok: false, error: (err && err.message) || String(err) }); }
       setTimeout(() => {
         if (pendingMisc.has(rid)) { pendingMisc.delete(rid); resolve({ ok: false, error: '检查更新超时，请检查网络或代理' }); }
-      }, 15000);
+      }, 30000);
     }),
     lookupIp: (ip) => new Promise((resolve) => {
       const fn = (sync as any).LookupIpAsync;
@@ -225,6 +227,7 @@ export const atkk: BridgeApi = window.atkk || createWebView2Bridge() || ({
   exportConfig: async () => ({ ok: false, error: '未检测到宿主运行时' }),
   importConfig: async () => ({ ok: false, error: '未检测到宿主运行时' }),
   checkUpdate: async () => ({ ok: false, error: '未检测到宿主运行时' }),
+  updTrace: () => {},
   downloadUpdate: async () => ({ ok: false, error: '未检测到宿主运行时' }),
   applyUpdate: () => {},
 });
