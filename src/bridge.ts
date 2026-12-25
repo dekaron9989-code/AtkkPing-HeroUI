@@ -29,7 +29,9 @@ export type BridgeApi = {
   lookupIp: (ip: string) => Promise<any>;
   exportConfig: () => Promise<{ ok: boolean; path?: string; error?: string; canceled?: boolean }>;
   importConfig: () => Promise<{ ok: boolean; path?: string; error?: string; canceled?: boolean }>;
-  checkUpdate: () => Promise<{ ok: boolean; current?: string; latest?: string; hasNew?: boolean; url?: string; error?: string }>;
+  checkUpdate: () => Promise<{ ok: boolean; current?: string; latest?: string; hasNew?: boolean; url?: string; asset?: string; assetSize?: number; error?: string }>;
+  downloadUpdate: (url: string) => Promise<{ ok: boolean; file?: string; size?: number; error?: string }>;
+  applyUpdate: (file: string) => void;
 };
 
 declare global {
@@ -154,6 +156,18 @@ function createWebView2Bridge(): BridgeApi | null {
     testAlert: () => { try { sync.TestAlert(); } catch { } },
     exportConfig: async () => callAsync('ExportConfigAsync', []),
     importConfig: async () => callAsync('ImportConfigAsync', []),
+    downloadUpdate: (url) => new Promise((resolve) => {
+      const fn = (sync as any).DownloadUpdateAsync;
+      if (typeof fn !== 'function') { resolve({ ok: false, file: '', error: '当前宿主不支持自动下载' }); return; }
+      const rid = 'dl' + (++seq) + '-' + Date.now().toString(36);
+      pendingMisc.set(rid, resolve);
+      try { fn.call(sync, url, rid); }
+      catch (err: any) { pendingMisc.delete(rid); resolve({ ok: false, error: (err && err.message) || String(err) }); }
+      setTimeout(() => {
+        if (pendingMisc.has(rid)) { pendingMisc.delete(rid); resolve({ ok: false, error: '下载超时，请到 Releases 手动下载' }); }
+      }, 300000);
+    }),
+    applyUpdate: (file) => { const fn = (sync as any).ApplyUpdate; if (typeof fn === 'function') fn.call(sync, file); },
     checkUpdate: () => new Promise((resolve) => {
       const fn = (sync as any).CheckUpdateAsync;
       if (typeof fn !== 'function') { resolve({ ok: false, error: '当前宿主版本不支持版本检查' }); return; }
@@ -211,4 +225,6 @@ export const atkk: BridgeApi = window.atkk || createWebView2Bridge() || ({
   exportConfig: async () => ({ ok: false, error: '未检测到宿主运行时' }),
   importConfig: async () => ({ ok: false, error: '未检测到宿主运行时' }),
   checkUpdate: async () => ({ ok: false, error: '未检测到宿主运行时' }),
+  downloadUpdate: async () => ({ ok: false, error: '未检测到宿主运行时' }),
+  applyUpdate: () => {},
 });

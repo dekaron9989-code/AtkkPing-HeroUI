@@ -720,10 +720,34 @@ namespace AtkkPingHeroUI
                     var o = json.Deserialize<Dictionary<string, object>>(text);
                     string tag = GetStr(o, "tag_name", "").TrimStart('v', 'V');
                     string url = GetStr(o, "html_url", "https://github.com/dekaron9989-code/AtkkPing-HeroUI/releases");
+                    /* Release 里挑 exe 资产：优先同名单文件，否则取第一个 .exe */
+                    string assetUrl = "";
+                    long assetSize = 0;
+                    object rawAssets = null;
+                    if (o != null) o.TryGetValue("assets", out rawAssets);
+                    var list = rawAssets as System.Collections.IEnumerable;
+                    if (list != null && !(rawAssets is string))
+                    {
+                        foreach (var item in list)
+                        {
+                            var d = item as Dictionary<string, object>;
+                            if (d == null) continue;
+                            string nm = GetStr(d, "name", "");
+                            if (!nm.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) continue;
+                            string u2 = GetStr(d, "browser_download_url", "");
+                            if (u2.Length == 0) continue;
+                            assetUrl = u2;
+                            long sz;
+                            if (long.TryParse(GetStr(d, "size", "0"), out sz)) assetSize = sz;
+                            if (string.Equals(nm, "AtkkPing-HeroUI.exe", StringComparison.OrdinalIgnoreCase)) break;
+                        }
+                    }
                     res["ok"] = true;
                     res["latest"] = tag;
                     res["url"] = url;
                     res["hasNew"] = CompareVersion(tag, Version()) > 0;
+                    res["asset"] = assetUrl;
+                    res["assetSize"] = assetSize;
                 }
                 catch (Exception ex)
                 {
@@ -734,6 +758,116 @@ namespace AtkkPingHeroUI
             });
             t.IsBackground = true;
             t.Start();
+        }
+
+        /* 下载新版 exe 到 %TEMP%，下载进度用 updateProgress 事件推给前端 */
+        public void DownloadUpdateAsync(string url, string requestId)
+        {
+            string rid = requestId == null ? "" : requestId;
+            string target = (url ?? "").Trim();
+            Thread t = new Thread(delegate()
+            {
+                var res = new Dictionary<string, object> { { "requestId", rid }, { "current", Version() } };
+                try
+                {
+                    if (target.Length == 0) throw new Exception("这个版本没提供 exe 资产，请到 Releases 页面手动下载。");
+                    string dir = Path.Combine(Path.GetTempPath(), "AtkkPingHeroUI_update");
+                    Directory.CreateDirectory(dir);
+                    string file = Path.Combine(dir, "AtkkPing-HeroUI.new.exe");
+                    if (File.Exists(file)) File.Delete(file);
+
+                    var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(target);
+                    req.Method = "GET";
+                    req.Timeout = 20000;
+                    req.ReadWriteTimeout = 60000;
+                    req.UserAgent = "AtkkPing-HeroUI/" + Version();
+                    req.Accept = "*/*";
+                    try
+                    {
+                        var px = System.Net.WebRequest.DefaultWebProxy;
+                        if (px != null) { req.Proxy = px; req.Proxy.Credentials = System.Net.CredentialCache.DefaultCredentials; }
+                    }
+                    catch { }
+
+                    using (var resp = (System.Net.HttpWebResponse)req.GetResponse())
+                    using (var rs = resp.GetResponseStream())
+                    using (var fs = new FileStream(file, FileMode.Create, FileAccess.Write, FileShare.None))
+                    {
+                        long total = resp.ContentLength;
+                        long got = 0;
+                        int lastStep = -1;
+                        byte[] buf = new byte[81920];
+                        int n;
+                        while ((n = rs.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            fs.Write(buf, 0, n);
+                            got += n;
+                            if (total > 0)
+                            {
+                                int pct = (int)(got * 100L / total);
+                                if (pct / 4 != lastStep)
+                                {
+                                    lastStep = pct / 4;
+                                    Emit("updateProgress", new Dictionary<string, object> { { "requestId", rid }, { "pct", pct }, { "got", got }, { "total", total } });
+                                }
+                            }
+                        }
+                    }
+                    long len = new FileInfo(file).Length;
+                    if (len < 200000L) throw new Exception("下载到的文件不完整（" + len + " 字节），请重试或到 Releases 手动下载。");
+                    res["ok"] = true;
+                    res["file"] = file;
+                    res["size"] = len;
+                }
+                catch (Exception ex)
+                {
+                    res["ok"] = false;
+                    res["error"] = ex.Message;
+                }
+                Emit("update", res);
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        /* 用批处理替换正在运行的 exe 再重启：本进程先退出，脚本等 2 秒后覆盖 */
+        public void ApplyUpdate(string file)
+        {
+            try
+            {
+                string cur = System.Windows.Forms.Application.ExecutablePath;
+                if (string.IsNullOrEmpty(cur) || !File.Exists(cur)) throw new Exception("定位当前程序路径失败");
+                string src = (file ?? "").Trim();
+                if (src.Length == 0 || !File.Exists(src)) throw new Exception("更新包不存在，请重新检查更新");
+
+                string bat = Path.Combine(Path.GetTempPath(), "atkk_update_" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".cmd");
+                var sb = new StringBuilder();
+                sb.AppendLine("@echo off");
+                sb.AppendLine("ping -n 3 127.0.0.1 >nul");
+                sb.AppendLine("copy /y \"" + cur + "\" \"" + cur + ".old\" >nul 2>&1");
+                sb.AppendLine("for /l %%i in (1,1,20) do (");
+                sb.AppendLine("  move /y \"" + src + "\" \"" + cur + "\" >nul 2>&1");
+                sb.AppendLine("  if not exist \"" + src + "\" goto done");
+                sb.AppendLine("  ping -n 2 127.0.0.1 >nul");
+                sb.AppendLine(")");
+                sb.AppendLine(":done");
+                sb.AppendLine("start \"\" \"" + cur + "\"");
+                sb.AppendLine("(goto) 2>nul & del \"%~f0\"");
+                File.WriteAllText(bat, sb.ToString(), Encoding.Default);
+
+                var psi = new ProcessStartInfo();
+                psi.FileName = "cmd.exe";
+                psi.Arguments = "/c \"" + bat + "\"";
+                psi.CreateNoWindow = true;
+                psi.UseShellExecute = false;
+                psi.WindowStyle = ProcessWindowStyle.Hidden;
+                Process.Start(psi);
+                if (form != null) form.BeginInvoke(new Action(delegate { form.Close(); }));
+            }
+            catch (Exception ex)
+            {
+                Emit("updateError", new Dictionary<string, object> { { "error", ex.Message } });
+            }
         }
         public void Minimize() { if (form != null) form.WindowState = FormWindowState.Minimized; }
         public void Close() { if (form != null) form.BeginInvoke(new Action(delegate { form.Close(); })); }

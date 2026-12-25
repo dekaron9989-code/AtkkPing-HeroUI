@@ -323,6 +323,8 @@ export default function App() {
   const [modal, setModal] = useState<null | 'dataSize' | 'pingLog' | 'notice' | 'about' | 'permission' | 'preset'>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const updBusy = useRef(false);
+  const [upd, setUpd] = useState<{ phase: 'check' | 'down' | 'apply' | 'err'; pct: number; ver: string; msg?: string } | null>(null);
   const [localIp, setLocalIp] = useState('127.0.0.1');
   const [version, setVersion] = useState('1.3.3');
   const [logPath, setLogPath] = useState('');
@@ -443,6 +445,11 @@ export default function App() {
       } else if (ev.type === 'status') {
         setStatus(ev.status);
         if (ev.logPath) setLogPath(ev.logPath);
+      } else if (ev.type === 'updateProgress') {
+        setUpd((u) => (u && u.phase === 'down' ? { ...u, pct: Number(ev.pct) || 0 } : u));
+      } else if (ev.type === 'updateError') {
+        setUpd({ phase: 'err', pct: 0, ver: '', msg: String(ev.error || '更新失败') });
+        updBusy.current = false;
       } else if (ev.type === 'env') {
         setIsAdmin(!!ev.isAdmin);
       } else if (ev.type === 'permission') {
@@ -753,11 +760,39 @@ export default function App() {
   }, []);
 
   const doCheckUpdate = useCallback(async () => {
-    addToast({ title: '正在检查更新…', color: 'default', timeout: 1500 });
+    if (updBusy.current) return;
+    updBusy.current = true;
+    setUpd({ phase: 'check', pct: 0, ver: '' });
+
     const r = await atkk.checkUpdate();
-    if (!r.ok) { addToast({ title: '检查更新失败', description: r.error, color: 'danger', timeout: 4200 }); return; }
-    if (r.hasNew) addToast({ title: `发现新版本 v${r.latest}`, description: '可在 Releases 页面下载最新单文件版', color: 'success', timeout: 7000 });
-    else addToast({ title: '已是最新版本', description: `当前 v${r.current}`, color: 'default', timeout: 3000 });
+    if (!r.ok) {
+      updBusy.current = false;
+      setUpd({ phase: 'err', pct: 0, ver: '', msg: r.error || '请求 GitHub 失败（可能被网络或代理拦截）' });
+      return;
+    }
+    if (!r.hasNew) {
+      updBusy.current = false;
+      setUpd(null);
+      addToast({ title: '已是最新版本', description: `当前 v${r.current}`, color: 'default', timeout: 3000 });
+      return;
+    }
+    if (!r.asset) {
+      updBusy.current = false;
+      setUpd({ phase: 'err', pct: 0, ver: r.latest || '', msg: '该 Release 没有 exe 资产，请到 Releases 页面手动下载' });
+      return;
+    }
+
+    setUpd({ phase: 'down', pct: 0, ver: r.latest || '' });
+    const d = await atkk.downloadUpdate(r.asset);
+    if (!d.ok || !d.file) {
+      updBusy.current = false;
+      setUpd({ phase: 'err', pct: 0, ver: r.latest || '', msg: d.error || '下载失败' });
+      return;
+    }
+
+    setUpd({ phase: 'apply', pct: 100, ver: r.latest || '' });
+    await new Promise((res) => setTimeout(res, 900));
+    atkk.applyUpdate(d.file);
   }, []);
 
   /* 菜单点外部关闭：用 document 捕获监听，而不是铺一层全屏遮罩——
@@ -889,6 +924,10 @@ export default function App() {
     ['权限', cats.permission, 'text-rose-700 border-rose-300 bg-rose-100'],
     ['其它', cats.other, 'text-slate-600 border-slate-200 bg-slate-50'],
   ];
+
+  const updText = !upd ? '' : upd.phase === 'check' ? '正在检查更新…'
+    : upd.phase === 'down' ? `正在下载 v${upd.ver}${upd.pct > 0 ? '  ' + upd.pct + '%' : ''}`
+      : upd.phase === 'apply' ? '下载完成，正在替换并重启…' : '更新失败';
 
   return (
     <div className="app-shell">
@@ -1469,6 +1508,26 @@ export default function App() {
               <button className="h-8 rounded-lg bg-blue-600 px-5 text-[13px] font-semibold text-white hover:bg-blue-700" onClick={() => setModal(null)}>确定</button>
             </div>
           </div>
+        </div>
+      )}
+
+      {upd && (
+        <div data-no-drag className="fixed bottom-4 right-4 z-[90] w-[312px] rounded-xl border border-slate-200 bg-white p-3 shadow-[0_18px_48px_-20px_rgba(15,23,42,0.45)]">
+          <div className="flex items-center gap-2">
+            <RefreshCw size={14} className={upd.phase === 'err' ? 'text-rose-500' : 'text-blue-600'} />
+            <span className="text-[12.5px] font-medium text-slate-700">{updText}</span>
+            {(upd.phase === 'err' || upd.phase === 'down') && (
+              <button className="ml-auto text-[11px] text-slate-400 hover:text-slate-600" onClick={() => { setUpd(null); updBusy.current = false; }}>关闭</button>
+            )}
+          </div>
+          {upd.phase === 'down' && (
+            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+              <div className="h-full rounded-full bg-blue-500" style={{ width: Math.max(2, Math.min(100, upd.pct)) + '%' }} />
+            </div>
+          )}
+          {upd.phase === 'err' && upd.msg && (
+            <div className="mt-1.5 text-[11px] leading-relaxed text-rose-600">{upd.msg}</div>
+          )}
         </div>
       )}
     </div>
