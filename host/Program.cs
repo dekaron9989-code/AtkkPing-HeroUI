@@ -327,7 +327,7 @@ namespace AtkkPingHeroUI
             catch { }
         }
 
-        public string Version() { return "1.5.1"; }
+        public string Version() { return "1.5.2"; }
         /* ---------------- PTR 反查（带缓存 + 400ms 超时，逐跳不卡主线） ---------------- */
         private string PtrOf(string ip)
         {
@@ -452,7 +452,7 @@ namespace AtkkPingHeroUI
             req.Method = "GET";
             req.Timeout = timeoutMs;
             req.ReadWriteTimeout = timeoutMs;
-            req.UserAgent = "AtkkPing-HeroUI/1.5.1";
+            req.UserAgent = "AtkkPing-HeroUI/1.5.2";
             req.Accept = "application/json";
             /* 走系统代理（用户机器上 git/浏览器都是这条），没有代理自然直连 */
             try
@@ -2247,7 +2247,7 @@ namespace AtkkPingHeroUI
                                 stream = ssl;
                             }
                             string hostHeader = port == (https ? 443 : 80) ? host : host + ":" + port;
-                            string req = "GET " + path + " HTTP/1.1\r\nHost: " + hostHeader + "\r\nUser-Agent: AtkkPing-HeroUI/1.5.1\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+                            string req = "GET " + path + " HTTP/1.1\r\nHost: " + hostHeader + "\r\nUser-Agent: AtkkPing-HeroUI/1.5.2\r\nAccept: */*\r\nConnection: close\r\n\r\n";
                             byte[] reqBytes = Encoding.ASCII.GetBytes(req);
                             var swReq = Stopwatch.StartNew();
                             stream.Write(reqBytes, 0, reqBytes.Length);

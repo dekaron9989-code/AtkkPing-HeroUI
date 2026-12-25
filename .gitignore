@@ -6,3 +6,8 @@ docs/AtkkPing-HeroUI.exe
 *.log
 *.tmp
 .vite/
+_patch_*.py
+_peek*.py
+_mkold.py
+_aitest.py
+*.new.exe
