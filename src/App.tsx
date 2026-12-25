@@ -322,6 +322,7 @@ export default function App() {
   const [filter, setFilter] = useState<'all' | 'reply' | 'timeout' | 'error'>('all');
   const [modal, setModal] = useState<null | 'dataSize' | 'pingLog' | 'notice' | 'about' | 'permission' | 'preset'>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement | null>(null);
   const [localIp, setLocalIp] = useState('127.0.0.1');
   const [version, setVersion] = useState('1.3.3');
   const [logPath, setLogPath] = useState('');
@@ -759,18 +760,54 @@ export default function App() {
     else addToast({ title: '已是最新版本', description: `当前 v${r.current}`, color: 'default', timeout: 3000 });
   }, []);
 
+  /* 菜单点外部关闭：用 document 捕获监听，而不是铺一层全屏遮罩——
+     遮罩会把「菜单打开时的第一次点击」吃掉，表现为“有概率点了没反应”。 */
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      const el = menuRef.current;
+      if (el && e.target instanceof Node && el.contains(e.target)) return;
+      setMenuOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setMenuOpen(false); };
+    document.addEventListener('mousedown', onDown, true);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onDown, true);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [menuOpen]);
+
+  /* 标题栏拖动：必须真的移动超过 4px 才交给宿主开始拖窗口。
+     原来按下即拖，点在标题栏空白处（比如齿轮旁边差几像素）就会把窗口拽走，
+     看起来像“按钮点了没反应”。 */
   const startDrag = (e: React.MouseEvent) => {
     if (e.button !== 0) return;
     const el = e.target as HTMLElement;
-    if (el.closest('button,[role="button"],a,input,select,textarea')) return;
-    try { (window as chromeWebview).chrome?.webview?.postMessage('atkk-drag'); } catch {}
+    if (el.closest('button,[role="button"],a,input,select,textarea,label,[data-no-drag]')) return;
+    const sx = e.clientX, sy = e.clientY;
+    let fired = false;
+    const cleanup = () => {
+      window.removeEventListener('mousemove', onMove, true);
+      window.removeEventListener('mouseup', onUp, true);
+    };
+    const onMove = (ev: MouseEvent) => {
+      if (fired) return;
+      if (Math.abs(ev.clientX - sx) + Math.abs(ev.clientY - sy) < 4) return;
+      fired = true;
+      cleanup();
+      try { (window as chromeWebview).chrome?.webview?.postMessage('atkk-drag'); } catch {}
+    };
+    const onUp = () => cleanup();
+    window.addEventListener('mousemove', onMove, true);
+    window.addEventListener('mouseup', onUp, true);
   };
 
   /* WebView2 铺满客户区，窗口边缘的命中测试到不了 Form：
      这里自己量边缘，把 WM_NCHITTEST 命中码发给宿主去走系统拖拽。 */
   useEffect(() => {
     const hit = (x: number, y: number) => {
-      const g = 6, w = window.innerWidth, h = window.innerHeight;
+      const g = 7, w = window.innerWidth, h = window.innerHeight;
       const left = x <= g, right = x >= w - g, top = y <= g, bottom = y >= h - g;
       if (top && left) return 13;
       if (top && right) return 14;
@@ -790,8 +827,26 @@ export default function App() {
       e.stopPropagation();
       try { (window as chromeWebview).chrome?.webview?.postMessage('atkk-resize:' + ht); } catch { }
     };
+    /* 光标形状：WebView2 铺满客户区，浏览器不会自动给窗口边缘画缩放箭头，得自己设。 */
+    const CUR: Record<number, string> = {
+      10: 'w-resize', 11: 'e-resize', 12: 'n-resize', 15: 's-resize',
+      13: 'nw-resize', 14: 'ne-resize', 16: 'sw-resize', 17: 'se-resize',
+    };
+    const move = (e: MouseEvent) => {
+      const ht = hit(e.clientX, e.clientY);
+      const want = CUR[ht] || '';
+      const b = document.body;
+      if (want) { if (b.dataset.edgeCursor !== want) { b.style.cursor = want; b.dataset.edgeCursor = want; } }
+      else if (b.dataset.edgeCursor) { b.style.cursor = ''; delete b.dataset.edgeCursor; }
+    };
     window.addEventListener('mousedown', down, true);
-    return () => window.removeEventListener('mousedown', down, true);
+    window.addEventListener('mousemove', move, true);
+    return () => {
+      window.removeEventListener('mousedown', down, true);
+      window.removeEventListener('mousemove', move, true);
+      document.body.style.cursor = '';
+      delete document.body.dataset.edgeCursor;
+    };
   }, []);
 
   const openCtx = (e: React.MouseEvent, line?: LineItem) => {
@@ -874,11 +929,9 @@ export default function App() {
             <Monitor size={16} className={miniOn ? 'text-blue-500' : ''} />
           </button>
           {/* 选项菜单：静态绝对定位浮层（HeroUI Dropdown 的 popover 在 WebView2 下会闪一帧） */}
-          <div className="menu-anchor">
+          <div className="menu-anchor" ref={menuRef}>
             <button className="win-btn" aria-label="选项菜单" aria-expanded={menuOpen} title="选项" onClick={() => setMenuOpen((v) => !v)}><SlidersHorizontal size={16} /></button>
             {menuOpen && (
-              <>
-                <div className="menu-scrim" onClick={() => setMenuOpen(false)} />
                 <div className="menu-pop">
                   {([
                     ['saveSession', <Save size={15} className="text-emerald-500" />, '保存会话(S)...', handleSaveSession],
@@ -903,7 +956,6 @@ export default function App() {
                     </button>
                   ))}
                 </div>
-              </>
             )}
           </div>
         

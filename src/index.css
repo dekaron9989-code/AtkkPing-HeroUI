@@ -106,7 +106,9 @@ html, body, #root {
 }
 
 .titlebar {
-  -webkit-app-region: drag;
+  /* 窗口拖动由 JS 发 postMessage('atkk-drag') 交给宿主处理。
+     这里刻意不写 -webkit-app-region: drag —— Chromium 会把 drag 区域内的
+     mousedown 当成窗口拖动吞掉，标题栏里的按钮和弹出菜单就会“有概率点不动”。 */
   height: 48px;
   flex: none;
   display: flex;
@@ -117,8 +119,7 @@ html, body, #root {
   border-bottom: 1px solid rgba(226,232,240,0.8);
   cursor: grab;
 }
-.titlebar button, .titlebar [role="button"] { -webkit-app-region: no-drag; }
-.titlebar button { cursor: pointer; }
+.titlebar button, .titlebar [role="button"] { cursor: pointer; }
 
 .action-stage {
   position: relative;
@@ -438,6 +439,18 @@ html, body, #root {
 /* ============ 标题栏「选项」菜单：静态绝对定位浮层 ============
    原来用 HeroUI Dropdown，popover 有淡入 + 定位测量，WebView2 下点开必闪一帧。 */
 .menu-anchor { position: relative; display: flex; align-items: center; }
+
+/* 左栏底部常驻操作条：参数再长，开始/停止也永远在视野里 */
+.pane-actions {
+  flex: none;
+  padding: 8px 14px 12px;
+  border-top: 1px solid rgba(226, 232, 240, 0.9);
+  background: #fff;
+}
+html[data-theme="dark"] .pane-actions {
+  border-top-color: #1f2937;
+  background: #0e1726;
+}
 .menu-scrim { position: fixed; inset: 0; z-index: 40; }
 .menu-pop {
   position: absolute;

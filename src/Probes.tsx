@@ -604,8 +604,9 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
 
   return (
     <div className="flex h-[calc(100vh-48px)] min-h-0 gap-3 p-3">
-      <aside className={`${cardCls} flex shrink-0 flex-col gap-3 overflow-y-auto p-3.5`} style={{ width: side.width }}>
-        <div className="section-caption"><Route size={14} /> 路由追踪（逐跳 ICMP）</div>
+      <aside className={`${cardCls} flex shrink-0 flex-col overflow-hidden p-0`} style={{ width: side.width }}>
+        <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto p-3.5">
+        <div className="section-caption"><Route size={14} /> 路由追踪（逐跳 · ICMP/TCP/UDP）</div>
         <div><Label>目标主机</Label><Input size="sm" value={host} onValueChange={setHost} placeholder="IP 或域名" startContent={<Route size={15} className="text-blue-500" />} classNames={{ inputWrapper: `${inputCls.inputWrapper} h-9 min-h-9 !px-3`, input: 'font-mono !text-[13px] !text-slate-800' }} /></div>
         <div className="grid grid-cols-2 gap-3">
           <div>
@@ -636,11 +637,6 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
         <label className="flex items-center gap-2 text-[12px] text-slate-600">
           <input type="checkbox" checked={names} onChange={(e) => setNames(e.target.checked)} /> 反向解析主机名（PTR）
         </label>
-        <ProbeAction running={running} onStart={go} onStop={stop} />
-        <div className="grid grid-cols-2 gap-2">
-          <div className="stat-tile"><div className="text-[10.5px] text-slate-500">已完成轮次</div><div className="mt-1 font-mono text-[18px] font-bold text-blue-600">{cycle}</div></div>
-          <div className="stat-tile"><div className="text-[10.5px] text-slate-500">到达跳数</div><div className="mt-1 font-mono text-[18px] font-bold text-emerald-600">{reached ? reached.hop : '--'}</div></div>
-        </div>
         <div className="rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2">
           <div className="mb-1.5 flex items-center gap-1 text-[11.5px] font-medium text-slate-600"><Bell size={11} /> 丢包 / 延迟告警</div>
           <label className="flex items-center gap-2 text-[11.5px] text-slate-600">
@@ -656,6 +652,14 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
           <div className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-full bg-emerald-500" /> 已到达目标</div>
           <div className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-full bg-blue-500" /> 中间路由</div>
           <div className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-full bg-slate-300" /> 无响应（* * *）</div>
+        </div>
+        </div>
+        <div className="pane-actions">
+          <ProbeAction running={running} onStart={go} onStop={stop} />
+          <div className="mt-2 grid grid-cols-2 gap-2">
+            <div className="stat-tile"><div className="text-[10.5px] text-slate-500">已完成轮次</div><div className="mt-1 font-mono text-[18px] font-bold text-blue-600">{cycle}</div></div>
+            <div className="stat-tile"><div className="text-[10.5px] text-slate-500">到达跳数</div><div className="mt-1 font-mono text-[18px] font-bold text-emerald-600">{reached ? reached.hop : '--'}</div></div>
+          </div>
         </div>
       </aside>
       <PaneGrip onDown={side.onDown} onReset={side.reset} />
