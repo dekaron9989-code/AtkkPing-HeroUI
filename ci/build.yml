@@ -19,6 +19,11 @@ jobs:
       - name: Install deps
         run: npm install --no-audit --no-fund
 
+      # 类型检查暂不阻塞构建：先把报告跑出来，摸干净了再改成硬失败。
+      - name: Typecheck (non-blocking)
+        continue-on-error: true
+        run: npx --no-install tsc --noEmit
+
       - name: Build single-file exe
         shell: powershell
         run: ./build-single.ps1

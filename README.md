@@ -105,6 +105,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build-single.ps1
 
 `pnpm dev` 可起 Vite 调前端样式，但探测功能依赖 C# 宿主，完整功能请跑构建后的 exe。
 
+CI 流水线在 `ci/build.yml`（安装依赖 → 类型检查（非阻塞）→ 构建单文件 exe → 命令行冒烟测试 → 上传产物）。OAuth App 令牌默认没有 `workflow` 权限，推不进 `.github/workflows`，需要把它复制到 `.github/workflows/build.yml` 再提交，或在令牌上补 `workflow` scope。
+
 ## 配置与日志
 
 - 配置：`%APPDATA%\AtkkPingHeroUI\settings.json`
