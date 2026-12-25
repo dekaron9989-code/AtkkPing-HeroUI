@@ -27,6 +27,9 @@ export type BridgeApi = {
   setMini: (host: string, lossText: string, rttText: string) => void;
   testAlert: () => void;
   lookupIp: (ip: string) => Promise<any>;
+  exportConfig: () => Promise<{ ok: boolean; path?: string; error?: string; canceled?: boolean }>;
+  importConfig: () => Promise<{ ok: boolean; path?: string; error?: string; canceled?: boolean }>;
+  checkUpdate: () => Promise<{ ok: boolean; current?: string; latest?: string; hasNew?: boolean; url?: string; error?: string }>;
 };
 
 declare global {
@@ -43,6 +46,7 @@ function createWebView2Bridge(): BridgeApi | null {
   const pending = new Map<string, (r: any) => void>();
   const pendingSession = new Map<string, (r: any) => void>();
   const pendingGeo = new Map<string, (r: any) => void>();
+  const pendingMisc = new Map<string, (r: any) => void>();
 
   /* 事件按帧合并：网段 / 批量模式一轮会产生数百条消息，逐条回调会让每个面板
      各自 setState，一帧内重复渲染多次。攒到下一帧统一派发，交给 React 批量更新。 */
@@ -66,6 +70,10 @@ function createWebView2Bridge(): BridgeApi | null {
     if (data.type === 'geo' && data.requestId) {
       const done = pendingGeo.get(data.requestId);
       if (done) { pendingGeo.delete(data.requestId); done(data); return; }
+    }
+    if (data.type === 'update' && data.requestId) {
+      const done = pendingMisc.get(data.requestId);
+      if (done) { pendingMisc.delete(data.requestId); done(data); return; }
     }
     if (data.type === 'sessionFile' && data.requestId) {
       const done = pendingSession.get(data.requestId);
@@ -144,6 +152,19 @@ function createWebView2Bridge(): BridgeApi | null {
     miniToggle: (show) => { try { sync.MiniToggle(!!show); } catch { } },
     setMini: (host, lossText, rttText) => { try { sync.SetMini(host || '', lossText || '', rttText || ''); } catch { } },
     testAlert: () => { try { sync.TestAlert(); } catch { } },
+    exportConfig: async () => callAsync('ExportConfigAsync', []),
+    importConfig: async () => callAsync('ImportConfigAsync', []),
+    checkUpdate: () => new Promise((resolve) => {
+      const fn = (sync as any).CheckUpdateAsync;
+      if (typeof fn !== 'function') { resolve({ ok: false, error: '当前宿主版本不支持版本检查' }); return; }
+      const rid = 'u' + (++seq) + '-' + Date.now().toString(36);
+      pendingMisc.set(rid, resolve);
+      try { fn.call(sync, rid); }
+      catch (err: any) { pendingMisc.delete(rid); resolve({ ok: false, error: (err && err.message) || String(err) }); }
+      setTimeout(() => {
+        if (pendingMisc.has(rid)) { pendingMisc.delete(rid); resolve({ ok: false, error: '检查更新超时，请检查网络或代理' }); }
+      }, 15000);
+    }),
     lookupIp: (ip) => new Promise((resolve) => {
       const fn = (sync as any).LookupIpAsync;
       if (typeof fn !== 'function') { resolve({ ok: false, error: '当前宿主版本不支持 IP 查询' }); return; }
@@ -187,4 +208,7 @@ export const atkk: BridgeApi = window.atkk || createWebView2Bridge() || ({
   setMini: () => {},
   testAlert: () => {},
   lookupIp: async () => ({ ok: false, error: '未检测到宿主运行时' }),
+  exportConfig: async () => ({ ok: false, error: '未检测到宿主运行时' }),
+  importConfig: async () => ({ ok: false, error: '未检测到宿主运行时' }),
+  checkUpdate: async () => ({ ok: false, error: '未检测到宿主运行时' }),
 });

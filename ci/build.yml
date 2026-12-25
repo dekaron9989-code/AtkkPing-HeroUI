@@ -1,0 +1,35 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install deps
+        run: npm install --no-audit --no-fund
+
+      - name: Build single-file exe
+        shell: powershell
+        run: ./build-single.ps1
+
+      - name: Smoke test CLI
+        shell: powershell
+        run: |
+          .\dist\AtkkPing-HeroUI.exe --cli -h 127.0.0.1 -n 2 -m icmp
+          if ($LASTEXITCODE -ne 0) { throw "CLI exit $LASTEXITCODE" }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AtkkPing-HeroUI
+          path: dist/AtkkPing-HeroUI.exe

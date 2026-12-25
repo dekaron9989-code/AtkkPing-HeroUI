@@ -6,7 +6,7 @@ import {
 } from '@heroui/react';
 import {
   Activity, AlertTriangle, ArrowDownToLine, ArrowUpRight, Bookmark, ChevronDown, Copy, Database, Download, FileSpreadsheet,
-  FileText, FolderOpen, Gauge, Globe2, Info, Maximize2, Minimize2, Minus, Monitor, Moon, Play, Radar, RadioTower, RotateCcw, Save,
+  FileBarChart, FileText, FolderOpen, Gauge, Globe2, Info, Maximize2, Minimize2, Minus, Monitor, Moon, Play, Radar, RadioTower, RefreshCw, RotateCcw, Save, Upload,
   Send, ShieldAlert, SlidersHorizontal, Sparkles, Square, Sun, Terminal, Timer, Trash2, WifiOff, X,
 } from 'lucide-react';
 import { atkk } from './bridge';
@@ -87,7 +87,7 @@ const LogRow = memo(function LogRow({ l, tone, onCtx, dense }: {
 }) {
   return (
     <div onContextMenu={(e) => onCtx(e, l)} title={dense ? l.line : undefined}
-      className={`flex items-start gap-1.5 ${tone} ${dense ? 'h-[21px] overflow-hidden' : ''}`}>
+      className={`flex items-start gap-1.5 ${tone} ${dense ? 'h-[23px] overflow-hidden' : ''}`}>
       {l.seq !== undefined && <span className="mt-[2px] shrink-0 rounded bg-slate-100 px-1 text-[10px] text-slate-500">#{l.seq}</span>}
       <span className={`min-w-0 flex-1 ${dense ? 'truncate whitespace-nowrap' : 'whitespace-pre-wrap break-words'}`}>{l.line}</span>
       {typeof l.rtt === 'number' && (
@@ -193,13 +193,13 @@ function StatTile({ label, value, unit, accent, icon, pulseKey, hint, className 
       animate={{ scale: 1 }}
       transition={{ type: 'spring', stiffness: 420, damping: 26 }}
     >
-      <div className="flex items-center justify-between text-[10.5px] leading-none text-slate-500">
+      <div className="flex items-center justify-between text-[11.5px] leading-none text-slate-500">
         <span className="truncate">{label}</span>
         {icon && <span className={`${accent || 'text-slate-400'} opacity-80`}>{icon}</span>}
       </div>
       <div className="mt-1.5 flex items-baseline gap-0.5 leading-none">
-        <span className={`font-mono text-[16px] font-bold tabular-nums ${accent || 'text-slate-800'}`}>{value}</span>
-        {unit && <span className="text-[10.5px] text-slate-400">{unit}</span>}
+        <span className={`font-mono text-[19px] font-bold tabular-nums ${accent || 'text-slate-800'}`}>{value}</span>
+        {unit && <span className="text-[11.5px] text-slate-400">{unit}</span>}
       </div>
     </motion.div>
   );
@@ -214,11 +214,11 @@ function TinyNum({ value, onChange, min = 0, max = 999999, disabled, w = 'w-[70p
         type="number" size="sm" min={min} max={max} value={String(value)} disabled={disabled}
         onValueChange={(v) => onChange(num(v, value))}
         classNames={{
-          inputWrapper: `input-shell h-8 min-h-8 ${w} !px-2 rounded-lg border border-slate-200 bg-white shadow-none data-[hover=true]:border-blue-300 group-data-[focus=true]:border-blue-500 group-data-[focus=true]:bg-white`,
-          input: 'text-center font-mono !text-[12.5px] !text-slate-800',
+          inputWrapper: `input-shell h-9 min-h-9 ${w} !px-2 rounded-lg border border-slate-200 bg-white shadow-none data-[hover=true]:border-blue-300 group-data-[focus=true]:border-blue-500 group-data-[focus=true]:bg-white`,
+          input: 'text-center font-mono !text-[13.5px] !text-slate-800',
         }}
       />
-      {suffix && <span className="text-[11.5px] text-slate-400">{suffix}</span>}
+      {suffix && <span className="text-[12px] text-slate-400">{suffix}</span>}
     </div>
   );
 }
@@ -230,8 +230,8 @@ function Chk({ children, checked, onChange, className = '' }: {
     <Checkbox size="sm" isSelected={checked} onValueChange={onChange}
       classNames={{
         base: `m-0 p-0 min-w-0 ${className}`,
-        wrapper: 'h-[18px] w-[18px] rounded-[5px] after:rounded-[5px]',
-        label: '!text-[12.5px] !text-slate-600 ps-1.5 pe-0 leading-none',
+        wrapper: 'h-[19px] w-[19px] rounded-[5px] after:rounded-[5px]',
+        label: '!text-[13.5px] !text-slate-600 ps-1.5 pe-0 leading-none',
       }}>
       {children}
     </Checkbox>
@@ -243,8 +243,8 @@ function Rad({ children, value }: { children: React.ReactNode; value: string }) 
     <Radio value={value} size="sm"
       classNames={{
         base: 'm-0 p-0 min-w-0',
-        wrapper: 'h-[18px] w-[18px]',
-        label: '!text-[12.5px] !text-slate-600 ps-1.5 pe-0 leading-none',
+        wrapper: 'h-[19px] w-[19px]',
+        label: '!text-[13.5px] !text-slate-600 ps-1.5 pe-0 leading-none',
       }}>
       {children}
     </Radio>
@@ -343,7 +343,7 @@ export default function App() {
   const [presets, setPresets] = useState<Preset[]>(() => loadPresets());
   const [presetName, setPresetName] = useState('');
   const [presetSel, setPresetSel] = useState('');
-  const side = useSideWidth('icmp', 356);
+  const side = useSideWidth('icmp', 386);
   const [ifaces, setIfaces] = useState<{ name: string; description: string; ip: string }[]>([]);
   const [gateway, setGateway] = useState('192.168.1.1');
   const lineId = useRef(0);
@@ -600,11 +600,11 @@ export default function App() {
   }, [lines, filter]);
 
   /* 行数上限按窗口高度算：大屏能多显示，小屏不白堆 DOM */
-  const MAX_ROWS = useMemo(() => Math.max(260, Math.min(4000, Math.round((window.innerHeight - 340) / 21))), []);
+  const MAX_ROWS = useMemo(() => Math.max(260, Math.min(4000, Math.round((window.innerHeight - 340) / 23))), []);
   const shownLines = useMemo(() => (visibleLines.length > MAX_ROWS ? visibleLines.slice(-MAX_ROWS) : visibleLines), [visibleLines, MAX_ROWS]);
 
   /* 虚拟滚动：超过 140 行只渲染视口内的行（固定 21px 行高） */
-  const ROW_H = 21;
+  const ROW_H = 23;
   const virtual = shownLines.length > 140;
   virtualRef.current = virtual;
   const winStart = virtual ? Math.max(0, Math.floor(vScroll / ROW_H) - 10) : 0;
@@ -694,12 +694,105 @@ export default function App() {
     }
   };
 
+  const saveReport = useCallback(async () => {
+    const rows = lines.slice(-3000).map((l) => l.line);
+    const c = stats.categories || EMPTY_STATS.categories!;
+    const esc = (s: string) => s.replace(/[&<>]/g, (m) => (m === '&' ? '&amp;' : m === '<' ? '&lt;' : '&gt;'));
+    const kv = (k: string, v: string) => `<tr><th>${k}</th><td>${esc(v)}</td></tr>`;
+    const tiles: [string, string][] = [
+      ['发送包', String(stats.sent)], ['接收', String(stats.received)], ['超时', String(stats.timeouts)],
+      ['丢包率', stats.loss.toFixed(2) + '%'], ['最小', ms0(stats.min)], ['最大', ms0(stats.max)],
+      ['平均', ms2(stats.avg)], ['抖动', ms2(stats.jitter)], ['标准差', ms2(stats.stddev)], ['P95', ms2(stats.p95)],
+    ];
+    const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>ATKKPING 报告 · ${esc(config.host || 'ICMP')}</title>`
+      + `<style>body{font:14px/1.65 "Segoe UI",-apple-system,sans-serif;color:#0f172a;margin:0;padding:28px 32px;}`
+      + `h1{font-size:19px;margin:0 0 4px}h2{font-size:14px;margin:22px 0 8px;color:#334155}`
+      + `.sub{color:#64748b;font-size:12px;margin-bottom:14px}`
+      + `.grid{display:grid;grid-template-columns:repeat(5,1fr);gap:8px}`
+      + `.t{border:1px solid #dbeafe;border-radius:10px;padding:8px 10px;background:#f8fbff}`
+      + `.t b{display:block;font:700 18px ui-monospace,Consolas,monospace;color:#1d4ed8}`
+      + `.t span{font-size:11px;color:#64748b}`
+      + `table.info{border-collapse:collapse;font-size:12.5px}table.info th{text-align:left;color:#64748b;font-weight:500;padding:3px 14px 3px 0;white-space:nowrap}`
+      + `table.info td{padding:3px 0;font-family:ui-monospace,Consolas,monospace}`
+      + `pre{margin:0;padding:12px;border:1px solid #e2e8f0;border-radius:10px;background:#fbfdff;font:12px/1.55 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-all;max-height:60vh;overflow:auto}`
+      + `footer{margin-top:18px;color:#94a3b8;font-size:11px}</style>`
+      + `<h1>ATKKPING 丢包测试报告</h1>`
+      + `<div class="sub">目标 ${esc(config.host || '—')} · 生成时间 ${new Date().toLocaleString('zh-CN')} · 版本 v${version}</div>`
+      + `<div class="grid">${tiles.map(([k, v]) => `<div class="t"><span>${k}</span><b>${esc(v)}</b></div>`).join('')}</div>`
+      + `<h2>探测参数</h2><table class="info">`
+      + kv('间隔', config.interval + ' ms' + (config.ignoreInterval ? '（最快 Ping）' : ''))
+      + kv('次数', config.forever ? '永远' : String(config.count))
+      + kv('TTL / 数据量', config.ttl + ' / ' + config.dataSize + ' B')
+      + kv('不分割数据包', config.df ? '是' : '否')
+      + kv('源网卡', config.sourceIp || '自动（系统默认路由）')
+      + kv('开始 / 经过', stats.start + ' / ' + stats.elapsed)
+      + `</table><h2>错误分类</h2><table class="info">`
+      + kv('超时 / 不可达', c.timeouts + ' / ' + c.unreachable)
+      + kv('TTL 过期 / 被过滤', c.ttl + ' / ' + c.filtered)
+      + kv('解析失败 / 权限 / 其它', c.resolve + ' / ' + c.permission + ' / ' + c.other)
+      + `</table><h2>结果明细（最近 ${rows.length} 条）</h2><pre>${esc(rows.join('\n')) || '（无数据）'}</pre>`
+      + `<footer>由 AtkkPing HeroUI v${version} 生成 · 基于 ATKKPING 修改</footer></html>`;
+    const r = await atkk.exportAny(html, `AtkkPing-report-${(config.host || 'icmp').replace(/[^\w.-]/g, '_')}-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '')}.html`, 'HTML 文件|*.html|所有文件|*.*');
+    addToast({ title: r.ok ? '报告已导出' : r.canceled ? '已取消' : '导出失败', description: r.ok ? r.path : r.error, color: r.ok ? 'success' : 'danger', timeout: 4200 });
+  }, [lines, stats, config, version]);
+
+  const doExportConfig = useCallback(async () => {
+    const r = await atkk.exportConfig();
+    addToast({ title: r.ok ? '配置已导出' : r.canceled ? '已取消' : '导出失败', description: r.ok ? r.path : r.error, color: r.ok ? 'success' : 'danger', timeout: 4200 });
+  }, []);
+
+  const doImportConfig = useCallback(async () => {
+    const r = await atkk.importConfig();
+    if (r.ok) {
+      addToast({ title: '配置已导入', description: '即将重载界面', color: 'success', timeout: 1600 });
+      setTimeout(() => { try { location.reload(); } catch { } }, 700);
+    } else if (!r.canceled) {
+      addToast({ title: '导入失败', description: r.error, color: 'danger', timeout: 4200 });
+    }
+  }, []);
+
+  const doCheckUpdate = useCallback(async () => {
+    addToast({ title: '正在检查更新…', color: 'default', timeout: 1500 });
+    const r = await atkk.checkUpdate();
+    if (!r.ok) { addToast({ title: '检查更新失败', description: r.error, color: 'danger', timeout: 4200 }); return; }
+    if (r.hasNew) addToast({ title: `发现新版本 v${r.latest}`, description: '可在 Releases 页面下载最新单文件版', color: 'success', timeout: 7000 });
+    else addToast({ title: '已是最新版本', description: `当前 v${r.current}`, color: 'default', timeout: 3000 });
+  }, []);
+
   const startDrag = (e: React.MouseEvent) => {
     if (e.button !== 0) return;
     const el = e.target as HTMLElement;
     if (el.closest('button,[role="button"],a,input,select,textarea')) return;
     try { (window as chromeWebview).chrome?.webview?.postMessage('atkk-drag'); } catch {}
   };
+
+  /* WebView2 铺满客户区，窗口边缘的命中测试到不了 Form：
+     这里自己量边缘，把 WM_NCHITTEST 命中码发给宿主去走系统拖拽。 */
+  useEffect(() => {
+    const hit = (x: number, y: number) => {
+      const g = 6, w = window.innerWidth, h = window.innerHeight;
+      const left = x <= g, right = x >= w - g, top = y <= g, bottom = y >= h - g;
+      if (top && left) return 13;
+      if (top && right) return 14;
+      if (bottom && left) return 16;
+      if (bottom && right) return 17;
+      if (left) return 10;
+      if (right) return 11;
+      if (top) return 12;
+      if (bottom) return 15;
+      return 0;
+    };
+    const down = (e: MouseEvent) => {
+      if (e.button !== 0) return;
+      const ht = hit(e.clientX, e.clientY);
+      if (!ht) return;
+      e.preventDefault();
+      e.stopPropagation();
+      try { (window as chromeWebview).chrome?.webview?.postMessage('atkk-resize:' + ht); } catch { }
+    };
+    window.addEventListener('mousedown', down, true);
+    return () => window.removeEventListener('mousedown', down, true);
+  }, []);
 
   const openCtx = (e: React.MouseEvent, line?: LineItem) => {
     e.preventDefault();
@@ -746,7 +839,8 @@ export default function App() {
     <div className="app-shell">
 
       {/* ============ Title bar ============ */}
-      <div className="titlebar" onMouseDown={startDrag}>
+      <div className="titlebar" onMouseDown={startDrag}
+        onDoubleClick={() => { try { (window as chromeWebview).chrome?.webview?.postMessage('atkk-max'); } catch { } }}>
         <div className="flex items-center gap-2.5">
           <img src={appIcon} alt="AtkkPing" draggable={false} className="h-8 w-8 rounded-[9px] object-contain shadow-[0_4px_12px_-3px_rgba(22,119,255,0.55)]" />
           <span className="text-[16px] font-extrabold tracking-wide text-slate-900">ATKKPING</span>
@@ -793,6 +887,9 @@ export default function App() {
                     ['testAlert', <AlertTriangle size={15} className="text-amber-500" />, '测试阈值通知', () => atkk.testAlert()],
                     ['log', <FileText size={15} className="text-blue-500" />, 'Ping 日志(L)...', () => setModal('pingLog')],
                     ['preset', <Bookmark size={15} className="text-blue-500" />, '参数预设...', () => setModal('preset')],
+                    ['expCfg', <Upload size={15} className="text-slate-500" />, '导出配置...', doExportConfig],
+                    ['impCfg', <Download size={15} className="text-slate-500" />, '导入配置...', doImportConfig],
+                    ['update', <RefreshCw size={15} className="text-emerald-600" />, '检查更新', doCheckUpdate],
                     ['default', <RotateCcw size={15} className="text-indigo-500" />, '默认设置(D)', handleReset],
                     ['theme', resolvedTheme === 'dark' ? <Moon size={15} className="text-indigo-400" /> : <Sun size={15} className="text-amber-500" />,
                       `主题：${themeMode === 'auto' ? '跟随系统' : themeMode === 'light' ? '浅色' : '深色'}`, cycleTheme],
@@ -1069,6 +1166,7 @@ export default function App() {
                 <Tooltip content="复制全部" placement="top"><Button isIconOnly size="sm" variant="light" aria-label="复制全部结果" className="h-7 w-7 min-w-7 text-slate-400 hover:bg-slate-100 hover:text-blue-600" onPress={() => copyText(exportText(), '已复制输出')}><Copy size={14} /></Button></Tooltip>
                 <Tooltip content="另存 TXT" placement="top"><Button isIconOnly size="sm" variant="light" aria-label="另存为 TXT" className="h-7 w-7 min-w-7 text-slate-400 hover:bg-slate-100 hover:text-blue-600" onPress={saveTxt}><Download size={14} /></Button></Tooltip>
                 <Tooltip content="导出 CSV" placement="top"><Button isIconOnly size="sm" variant="light" aria-label="导出 CSV" className="h-7 w-7 min-w-7 text-slate-400 hover:bg-slate-100 hover:text-emerald-600" onPress={saveCsv}><FileSpreadsheet size={14} /></Button></Tooltip>
+                <Tooltip content="生成 HTML 报告" placement="top"><Button isIconOnly size="sm" variant="light" aria-label="生成 HTML 报告" className="h-7 w-7 min-w-7 text-slate-400 hover:bg-slate-100 hover:text-indigo-600" onPress={saveReport}><FileBarChart size={14} /></Button></Tooltip>
                 <Tooltip content="清空" placement="top"><Button isIconOnly size="sm" variant="light" aria-label="清空结果" className="h-7 w-7 min-w-7 text-slate-400 hover:bg-slate-100 hover:text-rose-500" onPress={() => { setLines([]); setHistory([]); }}><Trash2 size={14} /></Button></Tooltip>
               </div>
             </div>
@@ -1080,7 +1178,7 @@ export default function App() {
                 </div>
               ) : (
                 <div
-                  className="px-3 pb-3 pt-2 font-mono text-[12px] leading-[21px]"
+                  className="px-3 pb-3 pt-2 font-mono text-[13px] leading-[23px]"
                   style={virtual ? { height: shownLines.length * ROW_H, position: 'relative' } : undefined}>
                   <div style={virtual ? { transform: `translateY(${winStart * ROW_H}px)` } : undefined}>
                     {windowLines.map((l) => (

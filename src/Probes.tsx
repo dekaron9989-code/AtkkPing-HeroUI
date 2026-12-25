@@ -13,13 +13,13 @@ type Line = { id: number; line: string; level: string; rtt?: number | null };
 type Stats = { sent: number; received: number; timeouts: number; errors: number; loss: number; min: number | null; max: number | null; avg: number | null };
 
 const EMPTY: Stats = { sent: 0, received: 0, timeouts: 0, errors: 0, loss: 0, min: null, max: null, avg: null };
-const inputCls = { inputWrapper: 'h-8 min-h-8 rounded-lg border border-slate-200 bg-white shadow-none data-[hover=true]:border-blue-300 group-data-[focus=true]:border-blue-500', input: 'font-mono !text-[12.5px] !text-slate-800' };
+const inputCls = { inputWrapper: 'h-9 min-h-9 rounded-lg border border-slate-200 bg-white shadow-none data-[hover=true]:border-blue-300 group-data-[focus=true]:border-blue-500', input: 'font-mono !text-[13.5px] !text-slate-800' };
 const cardCls = 'glass-card rounded-2xl';
 
-function Num({ value, onChange, min = 1, max = 999999, w = 'w-[86px]', suffix }: { value: number; onChange: (n: number) => void; min?: number; max?: number; w?: string; suffix?: string }) {
+function Num({ value, onChange, min = 1, max = 999999, w = 'w-[86px]', suffix, disabled }: { value: number; onChange: (n: number) => void; min?: number; max?: number; w?: string; suffix?: string; disabled?: boolean }) {
   return (
     <div className="flex items-center gap-1">
-      <Input type="number" size="sm" min={min} max={max} value={String(value)} onValueChange={(v) => { const n = Number(v); onChange(Number.isFinite(n) ? n : 0); }}
+      <Input type="number" size="sm" min={min} max={max} isDisabled={disabled} value={String(value)} onValueChange={(v) => { const n = Number(v); onChange(Number.isFinite(n) ? n : 0); }}
         classNames={{ ...inputCls, inputWrapper: `${inputCls.inputWrapper} ${w} !px-2`, input: `${inputCls.input} text-center` }} />
       {suffix && <span className="text-[11.5px] text-slate-400">{suffix}</span>}
     </div>
@@ -27,7 +27,7 @@ function Num({ value, onChange, min = 1, max = 999999, w = 'w-[86px]', suffix }:
 }
 
 function Label({ children }: { children: React.ReactNode }) {
-  return <div className="mb-1.5 text-[11.5px] text-slate-500">{children}</div>;
+  return <div className="mb-1.5 text-[12px] text-slate-500">{children}</div>;
 }
 
 export function SourceSelect({ ifaces, value, onChange }: { ifaces: Iface[]; value: string; onChange: (v: string) => void }) {
@@ -510,6 +510,8 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
   const [interval, setInterval_] = useState(1000);
   const [probes, setProbes] = useState(1);
   const [cyclesLimit, setCyclesLimit] = useState(3);
+  const [proto, setProto] = useState<'icmp' | 'tcp' | 'udp'>('icmp');
+  const [port, setPort] = useState(443);
   const [names, setNames] = useState(true);
   const [alertOn, setAlertOn] = useState(false);
   const [alertLoss, setAlertLoss] = useState(20);
@@ -520,12 +522,13 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
   const [hops, setHops] = useState<Record<number, Hop>>({});
   const [errorMsg, setErrorMsg] = useState('');
   const [routeNote, setRouteNote] = useState('');
-  const side = useSideWidth('mtr', 312);
+  const side = useSideWidth('mtr', 336);
   const { sort, toggle } = useSort('mtr', { key: 'hop', dir: 1 });
   useEffect(() => {
     const off = atkk.onEvent((ev) => {
       if (ev.type === 'status') { setRunning(ev.status === 'running'); if (ev.status === 'running') { setErrorMsg(''); setRouteNote(''); } }
       else if (ev.type === 'mtrError') setErrorMsg(String(ev.message || '路由追踪失败'));
+      else if (ev.type === 'mtrNotice') setRouteNote(String(ev.message || ''));
       else if (ev.type === 'mtrTarget') setTarget(String(ev.ip || ''));
       else if (ev.type === 'mtrCycle') setCycle(ev.cycle);
       else if (ev.type === 'routeChanged') {
@@ -562,7 +565,7 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
   const go = async () => {
     setHops({}); setCycle(0); setErrorMsg(''); setTarget(''); setRouteNote('');
     const alert = alertOn ? { enabled: true, lossPct: alertLoss, rttMs: alertRtt } : { enabled: false };
-    const r = await atkk.start({ mode: 'mtr', host: host.trim(), maxHops, timeout, interval, probesPerHop: probes, resolveNames: names, alert, count: cyclesLimit });
+    const r = await atkk.start({ mode: 'mtr', host: host.trim(), maxHops, timeout, interval, probesPerHop: probes, resolveNames: names, alert, count: cyclesLimit, proto, port });
     if (r && !r.ok) addToast({ title: '无法开始', description: r.error, color: 'danger', timeout: 4000 });
   };
   const stop = async () => { await atkk.stop(); };
@@ -604,6 +607,25 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
       <aside className={`${cardCls} flex shrink-0 flex-col gap-3 overflow-y-auto p-3.5`} style={{ width: side.width }}>
         <div className="section-caption"><Route size={14} /> 路由追踪（逐跳 ICMP）</div>
         <div><Label>目标主机</Label><Input size="sm" value={host} onValueChange={setHost} placeholder="IP 或域名" startContent={<Route size={15} className="text-blue-500" />} classNames={{ inputWrapper: `${inputCls.inputWrapper} h-9 min-h-9 !px-3`, input: 'font-mono !text-[13px] !text-slate-800' }} /></div>
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <Label>探测协议</Label>
+            <div className="grid h-9 grid-cols-3 gap-0 overflow-hidden rounded-lg border border-slate-200 bg-white">
+              {(['icmp', 'tcp', 'udp'] as const).map((k) => (
+                <button key={k} type="button" disabled={running} onClick={() => setProto(k)}
+                  className={`flex h-9 min-w-0 items-center justify-center whitespace-nowrap font-mono text-[12px] ${proto === k ? 'bg-blue-600 text-white' : 'bg-white text-slate-600 hover:bg-slate-50'}`}>
+                  {k.toUpperCase()}
+                </button>
+              ))}
+            </div>
+          </div>
+          <div><Label>{proto === 'icmp' ? '端口（ICMP 不用）' : '目标端口'}</Label><Num value={port} onChange={setPort} min={1} max={65535} disabled={proto === 'icmp'} w="w-full" /></div>
+        </div>
+        <div className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] leading-relaxed text-slate-500">
+          {proto === 'icmp'
+            ? 'ICMP：标准逐跳追踪，任何权限可用。'
+            : `${proto.toUpperCase()}：用 SYN/数据报试探 + 原始套接字抓 ICMP 差错反查跳，可穿过封禁 ICMP 的网络，需要以管理员身份运行。`}
+        </div>
         <div className="grid grid-cols-2 gap-3">
           <div><Label>最大跳数</Label><Num value={maxHops} onChange={setMaxHops} min={1} max={64} w="w-full" /></div>
           <div><Label>超时</Label><Num value={timeout} onChange={setTimeout_} min={200} max={10000} w="w-full" suffix="ms" /></div>

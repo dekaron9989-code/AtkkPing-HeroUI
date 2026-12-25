@@ -240,7 +240,7 @@ namespace AtkkPingHeroUI
             catch { }
         }
 
-        public string Version() { return "1.4.5"; }
+        public string Version() { return "1.5.0"; }
         /* ---------------- PTR 反查（带缓存 + 400ms 超时，逐跳不卡主线） ---------------- */
         private string PtrOf(string ip)
         {
@@ -280,6 +280,8 @@ namespace AtkkPingHeroUI
             return "";
         }
 
+        private readonly Dictionary<string, int> alertStreak = new Dictionary<string, int>();
+
         private void MaybeAlert(Dictionary<string, object> alertCfg, string mode, string host, double lossPct, double avgMs, int sent)
         {
             if (alertCfg == null || alertCfg.Count == 0 || !GetBool(alertCfg, "enabled", false)) return;
@@ -289,9 +291,26 @@ namespace AtkkPingHeroUI
             int cooldown = Math.Max(10, GetInt(alertCfg, "cooldownSec", 60));
             bool lossHit = lossLimit > 0 && lossPct >= lossLimit;
             bool rttHit = rttLimit > 0 && avgMs >= rttLimit;
-            if (!lossHit && !rttHit) return;
+            string streakKey = mode + "|" + host;
+            if (!lossHit && !rttHit)
+            {
+                lock (alertStreak) alertStreak.Remove(streakKey);
+                return;
+            }
+            /* 连续命中 N 次才告警：偶发一次抖动不刷屏 */
+            int need = Math.Max(1, Math.Min(10, GetInt(alertCfg, "consecutive", 1)));
+            int streak;
+            lock (alertStreak)
+            {
+                alertStreak.TryGetValue(streakKey, out streak);
+                streak++;
+                alertStreak[streakKey] = streak;
+            }
+            if (streak < need) return;
             if ((DateTime.Now - lastAlertAt).TotalSeconds < cooldown) return;
             lastAlertAt = DateTime.Now;
+            lock (alertStreak) alertStreak[streakKey] = 0;
+            try { System.Media.SystemSounds.Exclamation.Play(); } catch { }
 
             string title = "AtkkPing 告警 · " + host;
             var parts = new List<string>();
@@ -346,7 +365,7 @@ namespace AtkkPingHeroUI
             req.Method = "GET";
             req.Timeout = timeoutMs;
             req.ReadWriteTimeout = timeoutMs;
-            req.UserAgent = "AtkkPing-HeroUI/1.4.1";
+            req.UserAgent = "AtkkPing-HeroUI/1.5.0";
             req.Accept = "application/json";
             /* 走系统代理（用户机器上 git/浏览器都是这条），没有代理自然直连 */
             try
@@ -636,6 +655,86 @@ namespace AtkkPingHeroUI
             }
         }
 
+        /* ---------------- 配置导入 / 导出 / 版本检查 ---------------- */
+        private static string ConfigPath()
+        {
+            return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "AtkkPingHeroUI", "settings.json");
+        }
+
+        public void ExportConfigAsync(string requestId)
+        {
+            RunExportAsync(requestId, delegate
+            {
+                string srcPath = ConfigPath();
+                if (!File.Exists(srcPath)) return Json(new Dictionary<string, object> { { "ok", false }, { "error", "还没有可导出的配置（先改一次参数即可生成）。" } });
+                string path = AskSavePath("AtkkPing 配置 (*.json)|*.json|所有文件 (*.*)|*.*",
+                    "AtkkPing-settings-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + ".json");
+                if (string.IsNullOrEmpty(path)) return Json(new Dictionary<string, object> { { "ok", false }, { "canceled", true } });
+                File.Copy(srcPath, path, true);
+                return Json(new Dictionary<string, object> { { "ok", true }, { "path", path } });
+            });
+        }
+
+        /* 预设与多目标清单都落在 settings.json 里，导出这一份就等于把「搬家包」拿走了。 */
+        public void ImportConfigAsync(string requestId)
+        {
+            RunExportAsync(requestId, delegate
+            {
+                string path = AskOpenPath("AtkkPing 配置 (*.json)|*.json|所有文件 (*.*)|*.*");
+                if (string.IsNullOrEmpty(path)) return Json(new Dictionary<string, object> { { "ok", false }, { "canceled", true } });
+                string text = File.ReadAllText(path, Encoding.UTF8);
+                var incoming = json.Deserialize<Dictionary<string, object>>(text);
+                if (incoming == null || incoming.Count == 0) throw new Exception("这不是有效的配置文件。");
+                var root = ReadSettingsFile();
+                foreach (var kv in incoming) root[kv.Key] = kv.Value;
+                WriteSettingsFile(root);
+                return Json(new Dictionary<string, object> { { "ok", true }, { "path", path }, { "config", json.Serialize(root) } });
+            });
+        }
+
+        private static int CompareVersion(string a, string b)
+        {
+            try
+            {
+                string[] x = (a ?? "").Split('.'), y = (b ?? "").Split('.');
+                for (int i = 0; i < Math.Max(x.Length, y.Length); i++)
+                {
+                    int xi = i < x.Length ? Convert.ToInt32(new string(x[i].Where(char.IsDigit).ToArray())) : 0;
+                    int yi = i < y.Length ? Convert.ToInt32(new string(y[i].Where(char.IsDigit).ToArray())) : 0;
+                    if (xi != yi) return xi.CompareTo(yi);
+                }
+            }
+            catch { }
+            return 0;
+        }
+
+        public void CheckUpdateAsync(string requestId)
+        {
+            string rid = requestId == null ? "" : requestId;
+            Thread t = new Thread(delegate()
+            {
+                var res = new Dictionary<string, object> { { "requestId", rid }, { "current", Version() } };
+                try
+                {
+                    string text = HttpGetText("https://api.github.com/repos/dekaron9989-code/AtkkPing-HeroUI/releases/latest", 8000);
+                    var o = json.Deserialize<Dictionary<string, object>>(text);
+                    string tag = GetStr(o, "tag_name", "").TrimStart('v', 'V');
+                    string url = GetStr(o, "html_url", "https://github.com/dekaron9989-code/AtkkPing-HeroUI/releases");
+                    res["ok"] = true;
+                    res["latest"] = tag;
+                    res["url"] = url;
+                    res["hasNew"] = CompareVersion(tag, Version()) > 0;
+                }
+                catch (Exception ex)
+                {
+                    res["ok"] = false;
+                    res["error"] = ex.Message;
+                }
+                Emit("update", res);
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
         public void Minimize() { if (form != null) form.WindowState = FormWindowState.Minimized; }
         public void Close() { if (form != null) form.BeginInvoke(new Action(delegate { form.Close(); })); }
         public bool IsMaximized() { return form != null && form.WindowState == FormWindowState.Maximized; }
@@ -824,6 +923,31 @@ namespace AtkkPingHeroUI
             return path;
         }
 
+        private string AskOpenPath(string filter)
+        {
+            string path = null;
+            Action ask = delegate
+            {
+                try
+                {
+                    using (var dlg = new OpenFileDialog())
+                    {
+                        dlg.Filter = filter;
+                        dlg.InitialDirectory = LogDir();
+                        dlg.CheckFileExists = true;
+                        if (dlg.ShowDialog(form) == DialogResult.OK) path = dlg.FileName;
+                    }
+                }
+                catch { }
+            };
+            try
+            {
+                if (form != null && form.InvokeRequired) form.Invoke(ask);
+                else ask();
+            }
+            catch { }
+            return path;
+        }
         private string SafeName(string s)
         {
             if (string.IsNullOrEmpty(s)) return "result";
@@ -948,7 +1072,7 @@ namespace AtkkPingHeroUI
 
         /* --cli 无界面跑探测时把 line 事件打到控制台。GUI 与 CLI 复用同一套 RunHttp，
            证书校验/协议协商的行为完全一致，不会出现“命令行能过、界面不能过”。 */
-        private static bool CliEcho = false;
+        internal static bool CliEcho = false;
 
         private void Emit(string type, object payload)
         {
@@ -959,6 +1083,17 @@ namespace AtkkPingHeroUI
                     var p2 = payload as Dictionary<string, object>;
                     object ln;
                     if (p2 != null && p2.TryGetValue("line", out ln)) Console.WriteLine(Convert.ToString(ln));
+                }
+                else if (CliEcho && type == "mtr")
+                {
+                    var p3 = payload as Dictionary<string, object>;
+                    if (p3 != null)
+                    {
+                        object last; p3.TryGetValue("last", out last);
+                        Console.WriteLine(string.Format("hop {0,2}  {1,-16} {2,6}  loss {3,5}%  name={4}",
+                            p3["hop"], Convert.ToString(p3["address"]), last == null ? "   *" : Convert.ToString(last),
+                            Convert.ToString(p3["loss"]), Convert.ToString(p3["name"])));
+                    }
                 }
                 return;
             }
@@ -1410,6 +1545,12 @@ namespace AtkkPingHeroUI
         }
 
         /* --cli 的 HTTP(S) 模式：复用与 GUI 完全相同的实现，只把输出改到控制台 */
+        public void RunMtrHeadless(Dictionary<string, object> cfg)
+        {
+            currentMode = "mtr";
+            RunMtr(cfg);
+        }
+
         public void RunHttpHeadless(Dictionary<string, object> cfg)
         {
             currentMode = GetStr(cfg, "mode", "https");
@@ -1561,7 +1702,7 @@ namespace AtkkPingHeroUI
                                 stream = ssl;
                             }
                             string hostHeader = port == (https ? 443 : 80) ? host : host + ":" + port;
-                            string req = "GET " + path + " HTTP/1.1\r\nHost: " + hostHeader + "\r\nUser-Agent: AtkkPing-HeroUI/1.4.5\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+                            string req = "GET " + path + " HTTP/1.1\r\nHost: " + hostHeader + "\r\nUser-Agent: AtkkPing-HeroUI/1.5.0\r\nAccept: */*\r\nConnection: close\r\n\r\n";
                             byte[] reqBytes = Encoding.ASCII.GetBytes(req);
                             var swReq = Stopwatch.StartNew();
                             stream.Write(reqBytes, 0, reqBytes.Length);
@@ -1651,6 +1792,12 @@ namespace AtkkPingHeroUI
             int wantCycles = GetInt(cfg, "count", 3);
             int maxCycles = wantCycles <= 0 ? int.MaxValue : Math.Max(1, wantCycles);
             bool resolveNames = GetBool(cfg, "resolveNames", true);
+            /* proto=icmp 走系统 ICMP；tcp/udp 走「普通套接字带 TTL + 原始套接字收 ICMP 差错」，
+               ICMP 被云厂商/企业出口禁用时仍能定位每一跳。 */
+            string proto = GetStr(cfg, "proto", "icmp").Trim().ToLowerInvariant();
+            if (proto != "tcp" && proto != "udp") proto = "icmp";
+            int port = GetInt(cfg, "port", proto == "tcp" ? 443 : 33434);
+            if (port < 1 || port > 65535) port = proto == "tcp" ? 443 : 33434;
             var alertCfg = GetObj(cfg, "alert");
 
             Emit("status", new Dictionary<string, object> { { "status", "running" }, { "logPath", "" } });
@@ -1662,7 +1809,18 @@ namespace AtkkPingHeroUI
                 return;
             }
             string targetIp = target.ToString();
-            Emit("mtrTarget", new Dictionary<string, object> { { "host", host }, { "ip", targetIp } });
+            Emit("mtrTarget", new Dictionary<string, object> { { "host", host }, { "ip", targetIp }, { "proto", proto }, { "port", port } });
+            RawTraceListener raw = null;
+            if (proto != "icmp")
+            {
+                raw = RawTraceListener.Open(target, proto == "tcp" ? 6 : 17);
+                if (raw == null)
+                {
+                    Emit("mtrError", new Dictionary<string, object> { { "message", "TCP/UDP 路由追踪需要以管理员身份运行（原始套接字被系统拒绝）。可改用 ICMP 模式，或以管理员身份重新启动。" } });
+                    Emit("status", new Dictionary<string, object> { { "status", "stopped" }, { "reason", "error" }, { "logPath", "" } });
+                    return;
+                }
+            }
 
             /* 跨轮次累计：丢包率 / 平均 / 最好 / 最差都按累计值算，读法与 WinMTR 一致。 */
             var hSent = new int[maxHops + 2];
@@ -1700,40 +1858,16 @@ namespace AtkkPingHeroUI
                             /* 逐跳错开起始时间，避免整轮同时打出几十个 ICMP 被路由器限速丢包（否则丢包率虚高）。 */
                             int stagger = Math.Min(400, (ttl - 1) * 20);
                             if (stagger > 0) System.Threading.Thread.Sleep(stagger);
-                            int sentN = 0, okN = 0, sumRtt = 0, lastRtt = -1, bestRtt = -1, worstRtt = -1;
-                            double sumSq = 0;
-                            string addr = "";
-                            bool reached = false;
-                            uint lastStatus = 0u;
-                            string category = "timeout";
-                            for (int p = 0; p < probes; p++)
-                            {
-                                if (stopRequested) break;
-                                uint status; uint rtt; int rtl; int rbytes; string address; string error;
-                                var swProbe = Stopwatch.StartNew();
-                                var res = Echo(targetIp, timeout, (byte)ttl, false, 32, out status, out rtt, out rtl, out rbytes, out address, out error);
-                                int probeMs = (int)swProbe.ElapsedMilliseconds;
-                                bool ok = res != null && GetBool(res, "ok", false);
-                                bool expired = status == 11013u || status == 11014u;
-                                sentN++;
-                                lastStatus = status;
-                                if (ok || expired)
-                                {
-                                    if (!string.IsNullOrEmpty(address)) addr = address;
-                                    /* 路由器回的 TTL 过期报文里 PingReply.RoundtripTime 恒为 0，
-                                       这里用自己掐的 Stopwatch 兜底，否则每一跳都会显示 0ms。 */
-                                    int r = (int)rtt;
-                                    if (r <= 0) r = probeMs;
-                                    okN++; sumRtt += r; lastRtt = r; sumSq += (double)r * r;
-                                    if (bestRtt < 0 || r < bestRtt) bestRtt = r;
-                                    if (r > worstRtt) worstRtt = r;
-                                    category = ok ? "ok" : "ttl";
-                                    if (ok) { reached = true; break; }
-                                }
-                                else category = status == 11010u ? "timeout" : "other";
-                                /* 同一跳的多次采样拉开间隔：多数路由器对 ICMP 差错报文限速 ~1 次/秒，连打会把丢包率抬高。 */
-                                if (p < probes - 1) System.Threading.Thread.Sleep(120);
-                            }
+                            var agg = raw == null
+                                ? ProbeHopIcmp(targetIp, ttl, probes, timeout)
+                                : ProbeHopRaw(raw, target, targetIp, ttl, proto, port, probes, timeout);
+                            int sentN = agg.Sent, okN = agg.Recv;
+                            int sumRtt = agg.Sum, lastRtt = agg.Last, bestRtt = agg.Best, worstRtt = agg.Worst;
+                            double sumSq = agg.SumSq;
+                            string addr = agg.Addr;
+                            bool reached = agg.Reached;
+                            uint lastStatus = agg.Status;
+                            string category = agg.Category;
                             string hopName = "";
                             if (resolveNames && !string.IsNullOrEmpty(addr) && hName[ttl].Length == 0)
                                 hopName = PtrOf(addr);
@@ -1808,6 +1942,14 @@ namespace AtkkPingHeroUI
                         Emit("routeChanged", new Dictionary<string, object> { { "cycle", cycle }, { "hops", upto }, { "previous", prevRoute.ToArray() }, { "current", route.ToArray() } });
                     prevRoute = route;
                     prevReached = reachedHop > 0 ? reachedHop : 0;
+                    if (proto != "icmp" && cycle == 1 && reachedHop == 0)
+                    {
+                        int answered = 0;
+                        for (int i = 1; i <= upto; i++) if (hAddr[i].Length > 0) answered++;
+                        if (answered == 0)
+                            Emit("mtrNotice", new Dictionary<string, object> { { "proto", proto },
+                                { "message", "本网络没有返回 TCP/UDP 的超时报文（部分路由器只对 ICMP 回 TTL 过期）。可切回 ICMP 模式对比。" } });
+                    }
                     Emit("mtrCycleDone", new Dictionary<string, object> {
                         { "cycle", cycle }, { "hops", upto }, { "reached", reachedHop > 0 }, { "target", targetIp },
                         { "routeChanged", routeChanged }
@@ -1829,7 +1971,308 @@ namespace AtkkPingHeroUI
             }
             finally
             {
+                if (raw != null) { try { raw.Dispose(); } catch { } }
                 Emit("status", new Dictionary<string, object> { { "status", "stopped" }, { "reason", stopRequested ? "manual" : "completed" }, { "logPath", "" } });
+            }
+        }
+
+        /* ---------------- 逐跳探测核心：ICMP / TCP / UDP ---------------- */
+        private sealed class HopAgg
+        {
+            public int Sent, Recv, Sum, Last = -1, Best = -1, Worst = -1;
+            public double SumSq;
+            public string Addr = "";
+            public bool Reached;
+            public uint Status;
+            public string Category = "timeout";
+        }
+
+        private HopAgg ProbeHopIcmp(string targetIp, int ttl, int probes, int timeout)
+        {
+            var a = new HopAgg();
+            for (int p = 0; p < probes; p++)
+            {
+                if (stopRequested) break;
+                uint status; uint rtt; int rtl; int rbytes; string address; string error;
+                var swProbe = Stopwatch.StartNew();
+                var res = Echo(targetIp, timeout, (byte)ttl, false, 32, out status, out rtt, out rtl, out rbytes, out address, out error);
+                int probeMs = (int)swProbe.ElapsedMilliseconds;
+                bool ok = res != null && GetBool(res, "ok", false);
+                bool expired = status == 11013u || status == 11014u;
+                a.Sent++;
+                a.Status = status;
+                if (ok || expired)
+                {
+                    if (!string.IsNullOrEmpty(address)) a.Addr = address;
+                    /* 路由器回的 TTL 过期报文里 PingReply.RoundtripTime 恒为 0，用自己掐的表兜底 */
+                    int r = (int)rtt;
+                    if (r <= 0) r = probeMs;
+                    a.Recv++; a.Sum += r; a.Last = r; a.SumSq += (double)r * r;
+                    if (a.Best < 0 || r < a.Best) a.Best = r;
+                    if (r > a.Worst) a.Worst = r;
+                    a.Category = ok ? "ok" : "ttl";
+                    if (ok) { a.Reached = true; break; }
+                }
+                else a.Category = status == 11010u ? "timeout" : "other";
+                if (p < probes - 1) System.Threading.Thread.Sleep(120);
+            }
+            return a;
+        }
+
+        private HopAgg ProbeHopRaw(RawTraceListener raw, IPAddress target, string targetIp, int ttl, string proto, int port, int probes, int timeout)
+        {
+            var a = new HopAgg();
+            for (int p = 0; p < probes; p++)
+            {
+                if (stopRequested) break;
+                var hit = TraceProbe(raw, target, ttl, proto, port, timeout);
+                a.Sent++;
+                if (hit.Ok)
+                {
+                    a.Recv++;
+                    int r = hit.Rtt < 0 ? 0 : hit.Rtt;
+                    a.Sum += r; a.Last = r; a.SumSq += (double)r * r;
+                    if (a.Best < 0 || r < a.Best) a.Best = r;
+                    if (r > a.Worst) a.Worst = r;
+                    if (!string.IsNullOrEmpty(hit.Addr)) a.Addr = hit.Addr;
+                    a.Category = hit.Category;
+                    a.Status = hit.Reached ? 0u : 11013u;
+                    if (hit.Reached) { a.Reached = true; break; }
+                }
+                else a.Category = "timeout";
+                if (p < probes - 1) System.Threading.Thread.Sleep(120);
+            }
+            return a;
+        }
+
+        private sealed class TraceHit
+        {
+            public bool Ok, Reached;
+            public string Addr = "";
+            public int Rtt = -1;
+            public string Category = "timeout";
+        }
+
+        private TraceHit TraceProbe(RawTraceListener raw, IPAddress target, int ttl, string proto, int port, int timeout)
+        {
+            var hit = new TraceHit();
+            bool v6 = target.AddressFamily == AddressFamily.InterNetworkV6;
+            bool tcp = proto == "tcp";
+            Socket s = null;
+            int localPort = 0;
+            bool registered = false;
+            try
+            {
+                s = new Socket(v6 ? AddressFamily.InterNetworkV6 : AddressFamily.InterNetwork,
+                    tcp ? SocketType.Stream : SocketType.Dgram, tcp ? ProtocolType.Tcp : ProtocolType.Udp);
+                s.Bind(new IPEndPoint(v6 ? IPAddress.IPv6Any : IPAddress.Any, 0));
+                localPort = ((IPEndPoint)s.LocalEndPoint).Port;
+                var slot = raw.Register(localPort);
+                registered = true;
+                if (v6) s.SetSocketOption(SocketOptionLevel.IPv6, SocketOptionName.HopLimit, ttl);
+                else s.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.IpTimeToLive, ttl);
+                var ep = new IPEndPoint(target, port);
+                var sw = Stopwatch.StartNew();
+                int wait = Math.Max(150, timeout);
+                bool connected = false;
+                SocketError err = SocketError.Success;
+                if (tcp)
+                {
+                    /* 异步连接：不能用同步 Connect，否则一跳超时会把整个线程卡住十几秒 */
+                    IAsyncResult ar = s.BeginConnect(ep, null, null);
+                    int idx = WaitHandle.WaitAny(new WaitHandle[] { slot.Done.WaitHandle, ar.AsyncWaitHandle }, wait);
+                    if (idx == 1)
+                    {
+                        try { s.EndConnect(ar); connected = true; }
+                        catch (SocketException ex) { err = ex.SocketErrorCode; }
+                        catch { }
+                    }
+                }
+                else
+                {
+                    try { s.SendTo(new byte[24], ep); } catch { }
+                    slot.Done.Wait(wait);
+                }
+                int rtt = (int)sw.ElapsedMilliseconds;
+                if (connected)
+                {
+                    hit.Ok = true; hit.Reached = true; hit.Addr = target.ToString(); hit.Rtt = rtt; hit.Category = "ok";
+                }
+                else if (slot.Done.IsSet)
+                {
+                    bool fromTarget = string.Equals(slot.Addr, target.ToString(), StringComparison.OrdinalIgnoreCase);
+                    hit.Ok = true;
+                    hit.Addr = slot.Addr;
+                    hit.Rtt = Math.Min(rtt, timeout);
+                    if (slot.Kind == "ttl") hit.Category = "ttl";
+                    else if (fromTarget) { hit.Reached = true; hit.Category = "ok"; }
+                    else hit.Category = "unreach";
+                }
+                else if (tcp && err == SocketError.ConnectionRefused)
+                {
+                    /* 目标端口回 RST = 包已经到目标主机 */
+                    hit.Ok = true; hit.Reached = true; hit.Addr = target.ToString(); hit.Rtt = rtt; hit.Category = "ok";
+                }
+                else hit.Category = "timeout";
+            }
+            catch { hit.Category = "other"; }
+            finally
+            {
+                if (registered) { try { raw.Unregister(localPort); } catch { } }
+                if (s != null) { try { s.Close(); } catch { } }
+            }
+            return hit;
+        }
+
+        /* 原始套接字监听 ICMP / ICMPv6 差错报文，按「本地源端口」把每一跳的地址回收给探测线程。 */
+        private sealed class RawTraceListener : IDisposable
+        {
+            private readonly Socket sock;
+            private readonly Thread th;
+            private volatile bool stop;
+            private readonly int proto;
+            private readonly bool v6;
+            private readonly byte[] targetBytes;
+            private readonly Dictionary<int, Slot> pending = new Dictionary<int, Slot>();
+
+            internal sealed class Slot
+            {
+                public readonly System.Threading.ManualResetEventSlim Done = new System.Threading.ManualResetEventSlim(false);
+                public volatile string Addr = "";
+                public volatile string Kind = "";
+            }
+
+            public static RawTraceListener Open(IPAddress target, int proto)
+            {
+                Socket s = null;
+                try
+                {
+                    bool six = target.AddressFamily == AddressFamily.InterNetworkV6;
+                    /* 必须先算出「去目标走哪个本地地址」：SIO_RCVALL 绑定在 0.0.0.0 上会直接报参数无效，
+                       绑错网卡又会抓不到本接口的流量。 */
+                    IPAddress local = RouteLocal(target);
+                    s = six
+                        ? new Socket(AddressFamily.InterNetworkV6, SocketType.Raw, ProtocolType.IcmpV6)
+                        : new Socket(AddressFamily.InterNetwork, SocketType.Raw, ProtocolType.IP);
+                    s.Bind(new IPEndPoint(local, 0));
+                    s.ReceiveBufferSize = 1 << 20;
+                    if (!six) s.IOControl(IOControlCode.ReceiveAll, new byte[] { 1, 0, 0, 0 }, null);
+                    return new RawTraceListener(s, proto, six, target.GetAddressBytes());
+                }
+                catch
+                {
+                    try { if (s != null) s.Close(); } catch { }
+                    return null;
+                }
+            }
+
+            private static IPAddress RouteLocal(IPAddress target)
+            {
+                try
+                {
+                    using (var probe = new Socket(target.AddressFamily, SocketType.Dgram, ProtocolType.Udp))
+                    {
+                        probe.Connect(new IPEndPoint(target, 9));
+                        var ep = probe.LocalEndPoint as IPEndPoint;
+                        if (ep != null) return ep.Address;
+                    }
+                }
+                catch { }
+                return target.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any;
+            }
+
+            private RawTraceListener(Socket s, int proto, bool v6, byte[] target)
+            {
+                sock = s; this.proto = proto; this.v6 = v6; targetBytes = target;
+                th = new Thread(Loop);
+                th.IsBackground = true;
+                th.Name = "atkk-trace-raw";
+                th.Start();
+            }
+
+            public Slot Register(int port)
+            {
+                var slot = new Slot();
+                lock (pending) pending[port] = slot;
+                return slot;
+            }
+
+            public void Unregister(int port)
+            {
+                lock (pending) pending.Remove(port);
+            }
+
+            private void Loop()
+            {
+                var buf = new byte[65535];
+                while (!stop)
+                {
+                    try
+                    {
+                        int n = sock.Receive(buf);
+                        if (n > 0) Parse(buf, n);
+                    }
+                    catch
+                    {
+                        if (stop) return;
+                        System.Threading.Thread.Sleep(20);
+                    }
+                }
+            }
+
+            private void Parse(byte[] b, int n)
+            {
+                if (v6) { Parse6(b, n); return; }
+                if (n < 28) return;
+                int ihl = (b[0] & 0x0F) * 4;
+                if (ihl < 20 || b[9] != 1) return;   // 只处理 ICMP
+                int type = b[ihl];
+                if (type != 11 && type != 3) return;
+                int inner = ihl + 8;
+                if (inner + 20 > n) return;
+                int innerIhl = (b[inner] & 0x0F) * 4;
+                if (innerIhl < 20 || inner + innerIhl + 4 > n) return;
+                if (b[inner + 9] != proto) return;
+                int dstOff = inner + 16;
+                for (int i = 0; i < 4; i++) if (b[dstOff + i] != targetBytes[i]) return;
+                int t = inner + innerIhl;
+                int srcPort = (b[t] << 8) | b[t + 1];
+                string hop = b[12] + "." + b[13] + "." + b[14] + "." + b[15];
+                Fill(srcPort, hop, type == 11 ? "ttl" : "unreach");
+            }
+
+            private void Parse6(byte[] b, int n)
+            {
+                if (n < 8 + 40 + 4) return;
+                int type = b[0];
+                /* 3 = Time Exceeded，1 = Destination Unreachable */
+                if (type != 3 && type != 1) return;
+                int inner = 8;
+                if (b[inner + 6] != proto) return;
+                int dstOff = inner + 24;
+                for (int i = 0; i < 16; i++) if (b[dstOff + i] != targetBytes[i]) return;
+                int t = inner + 40;
+                int srcPort = (b[t] << 8) | b[t + 1];
+                var hopBytes = new byte[16];
+                Array.Copy(b, inner + 8, hopBytes, 0, 16);
+                Fill(srcPort, new IPAddress(hopBytes).ToString(), type == 3 ? "ttl" : "unreach");
+            }
+
+            private void Fill(int port, string hop, string kind)
+            {
+                Slot slot = null;
+                lock (pending) pending.TryGetValue(port, out slot);
+                if (slot == null || slot.Done.IsSet) return;
+                slot.Addr = hop;
+                slot.Kind = kind;
+                try { slot.Done.Set(); } catch { }
+            }
+
+            public void Dispose()
+            {
+                stop = true;
+                try { sock.Close(); } catch { }
+                try { th.Join(300); } catch { }
             }
         }
 
@@ -2826,6 +3269,8 @@ namespace AtkkPingHeroUI
             StartPosition = FormStartPosition.CenterScreen;
             Size = new Size(1180, 800);
             MinimumSize = new Size(960, 620);
+            /* 无边框窗口最大化会盖住任务栏，先把最大化边界夹到工作区 */
+            MaximizedBounds = Screen.FromControl(this).WorkingArea;
             BackColor = Color.FromArgb(242, 245, 250);
             ForeColor = Color.FromArgb(15, 23, 42);
             ShowIcon = true;
@@ -2841,6 +3286,7 @@ namespace AtkkPingHeroUI
             Resize += (s, e) =>
             {
                 bool max = WindowState == FormWindowState.Maximized;
+                if (!max) MaximizedBounds = Screen.FromControl(this).WorkingArea;
                 ApplyWindowShape(max);
                 if (max != lastMaximized) { lastMaximized = max; bridge.NotifyMaximized(max); }
             };
@@ -2866,6 +3312,22 @@ namespace AtkkPingHeroUI
                             {
                                 DragNative.ReleaseCapture();
                                 DragNative.SendMessage(Handle, 0xA1, (IntPtr)2, IntPtr.Zero);
+                            }
+                            else if (msg == "atkk-max")
+                            {
+                                WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
+                            }
+                            else if (msg != null && msg.StartsWith("atkk-resize:"))
+                            {
+                                /* WebView2 铺满整个客户区，边缘的 WM_NCHITTEST 到不了 Form，
+                                   改由前端命中边缘后回报命中码，这里再走系统的非客户区拖拽。 */
+                                int ht = 0;
+                                try { ht = Convert.ToInt32(msg.Substring(12)); } catch { }
+                                if (ht >= 10 && ht <= 17)
+                                {
+                                    DragNative.ReleaseCapture();
+                                    DragNative.SendMessage(Handle, 0xA1, (IntPtr)ht, IntPtr.Zero);
+                                }
                             }
                         }
                         catch { }
@@ -3078,7 +3540,7 @@ namespace AtkkPingHeroUI
     {
         [STAThread]
         /* ---------------- 命令行模式 ----------------
-           AtkkPing-HeroUI.exe --cli -h 8.8.8.8 -n 10 -i 1000 -o out.csv [-m icmp|mtr]
+           AtkkPing-HeroUI.exe --cli -h 8.8.8.8 -n 10 -i 1000 -o out.csv [-m icmp|mtr|tcptrace|udptrace] [-p port]
            便于计划任务 / 监控脚本调用，不创建任何窗口。 */
         internal static int RunCli(string[] args)
         {
@@ -3123,28 +3585,21 @@ namespace AtkkPingHeroUI
                 pb.RunHttpHeadless(cfg);
                 return 0;
             }
-            if (mode == "mtr")
+            if (mode == "mtr" || mode == "tcptrace" || mode == "udptrace")
             {
-                for (int ttl = 1; ttl <= maxHops; ttl++)
+                var pb = new PingBridge(null);
+                var traceCfg = new Dictionary<string, object>
                 {
-                    uint status; uint rtt; int rt, rb; string addr, err;
-                    var sw = Stopwatch.StartNew();
-                    PingBridge.Echo(host, timeout, (byte)ttl, false, 32, out status, out rtt, out rt, out rb, out addr, out err);
-                    int ms = (int)sw.ElapsedMilliseconds;
-                    sent++;
-                    bool ok = status == 0u;
-                    bool hop = ok || status == 11013u || status == 11014u;
-                    if (hop) okCount++;
-                    string line = string.Format("{0,2}  {1,-16} {2}", ttl, addr, status == 11010u ? "*  超时" : (ok ? ms + " ms  到达" : ms + " ms"));
-                    Console.WriteLine(line);
-                    sb.AppendLine(string.Join(",", new string[] {
-                        DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff"), ttl.ToString(), host, addr,
-                        hop ? ms.ToString() : "", status.ToString(),
-                        status == 0u ? "ok" : (status == 11010u ? "timeout" : (status == 11013u ? "ttl" : "other")),
-                        ok ? "Reached" : err.Replace(",", "，")
-                    }));
-                    if (ok) break;
-                }
+                    { "host", host },
+                    { "proto", mode == "tcptrace" ? "tcp" : (mode == "udptrace" ? "udp" : "icmp") },
+                    { "port", port > 0 ? port : (mode == "tcptrace" ? 443 : 33434) },
+                    { "count", 1 }, { "maxHops", maxHops }, { "timeout", timeout },
+                    { "interval", interval }, { "probesPerHop", 1 }, { "resolveNames", true }
+                };
+                PingBridge.CliEcho = true;
+                try { pb.RunMtrHeadless(traceCfg); }
+                finally { PingBridge.CliEcho = false; }
+                return 0;
             }
             else
             {
