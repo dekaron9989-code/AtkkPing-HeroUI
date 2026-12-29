@@ -585,12 +585,14 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
       .then((r) => addToast({ title: r.ok ? '已导出文本' : '导出失败', description: r.ok ? r.path : r.error, color: r.ok ? 'success' : 'danger', timeout: 2800 }));
   };
   const doExportHtml = () => {
-    const html = `<!doctype html><meta charset="utf-8"><title>MTR ${target || host}</title>`
+    const esc = (s: any) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const safeTarget = esc(target || host);
+    const html = `<!doctype html><meta charset="utf-8"><title>MTR ${safeTarget}</title>`
       + `<style>body{font:13px/1.6 -apple-system,Segoe UI,sans-serif;padding:20px;color:#0f172a}h1{font-size:16px}table{border-collapse:collapse;width:100%;font-family:ui-monospace,Consolas,monospace;font-size:12px}th,td{border:1px solid #dbeafe;padding:4px 8px;text-align:right}th{background:#eff6ff}td:nth-child(2),td:nth-child(3){text-align:left}.x{color:#e11d48}</style>`
-      + `<h1>ATKKPING 路由追踪 · ${host} → ${target || host}</h1><p>轮次 ${cycle} · ${new Date().toLocaleString('zh-CN')}</p><table><thead><tr>`
+      + `<h1>ATKKPING 路由追踪 · ${esc(host)} → ${safeTarget}</h1><p>轮次 ${cycle} · ${new Date().toLocaleString('zh-CN')}</p><table><thead><tr>`
       + ['跳', '节点', '地址', '丢包%', '发送', '接收', '丢失', '最新', '平均', '最好', '最差', '偏差'].map((h) => `<th>${h}</th>`).join('')
       + '</tr></thead><tbody>'
-      + list.map((h) => `<tr><td>${h.hop}</td><td>${h.name || '???'}</td><td>${h.address || '???'}</td>`
+      + list.map((h) => `<tr><td>${h.hop}</td><td>${esc(h.name || '???')}</td><td>${esc(h.address || '???')}</td>`
         + `<td class="${h.loss > 0 ? 'x' : ''}">${h.sent ? h.loss.toFixed(1) : '100.0'}</td><td>${h.sent}</td><td>${h.recv}</td><td>${h.lost}</td>`
         + `<td>${h.last ?? '-'}</td><td>${h.avg !== null ? h.avg.toFixed(1) : '-'}</td><td>${h.best ?? '-'}</td><td>${h.worst ?? '-'}</td><td>${h.stdev !== null ? h.stdev.toFixed(1) : '-'}</td></tr>`).join('')
       + '</tbody></table>';

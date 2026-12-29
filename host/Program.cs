@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -12,6 +12,7 @@ using System.Net.Security;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -52,11 +53,12 @@ namespace AtkkPingHeroUI
 
         internal static void EnableModernTls()
         {
-            try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072; }
-            catch { }
+            /* 只启用 TLS 1.2/1.3：TLS 1.0/1.1 已被 GitHub 停用，保留只会增加降级面。 */
+            try { ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12; } catch { }
+            try { ServicePointManager.SecurityProtocol |= (SecurityProtocolType)12288; } catch { }
             try { ServicePointManager.Expect100Continue = false; }
             catch { }
-            try { ServicePointManager.DefaultConnectionLimit = 8; }
+            try { ServicePointManager.DefaultConnectionLimit = 16; }
             catch { }
             ProxyServer = ReadWinInetProxy();
             if (!string.IsNullOrEmpty(ProxyServer))
@@ -327,7 +329,7 @@ namespace AtkkPingHeroUI
             catch { }
         }
 
-        public string Version() { return "1.5.2"; }
+        public string Version() { return "1.5.3"; }
         /* ---------------- PTR 反查（带缓存 + 400ms 超时，逐跳不卡主线） ---------------- */
         private string PtrOf(string ip)
         {
@@ -452,7 +454,7 @@ namespace AtkkPingHeroUI
             req.Method = "GET";
             req.Timeout = timeoutMs;
             req.ReadWriteTimeout = timeoutMs;
-            req.UserAgent = "AtkkPing-HeroUI/1.5.2";
+            req.UserAgent = "AtkkPing-HeroUI/1.5.3";
             req.Accept = "application/json";
             /* 走系统代理（用户机器上 git/浏览器都是这条），没有代理自然直连 */
             try
@@ -965,22 +967,69 @@ namespace AtkkPingHeroUI
             return tag;
         }
 
+        /* 官方 Release 是版本与校验值的唯一真值：asset.digest 提供 sha256。
+           package.json / 镜像仅作为网络受限时的版本发现兜底，绝不作为下载信任依据。 */
+        private void FetchOfficialRelease(out string tag, out string assetUrl, out long assetSize, out string sha256, out string pageUrl)
+        {
+            tag = ""; assetUrl = ""; assetSize = 0; sha256 = "";
+            pageUrl = "https://github.com/dekaron9989-code/AtkkPing-HeroUI/releases";
+            string text = HttpGetText("https://api.github.com/repos/dekaron9989-code/AtkkPing-HeroUI/releases/latest", 8000);
+            var o = json.Deserialize<Dictionary<string, object>>(text);
+            tag = GetStr(o, "tag_name", "").TrimStart('v', 'V');
+            if (tag.Length == 0) throw new Exception("API 没有返回 tag_name。");
+            string html = GetStr(o, "html_url", "");
+            if (html.Length > 0) pageUrl = html;
+            object rawAssets = null;
+            if (o != null) o.TryGetValue("assets", out rawAssets);
+            var list = rawAssets as System.Collections.IEnumerable;
+            if (list != null && !(rawAssets is string))
+            {
+                foreach (var item in list)
+                {
+                    var d = item as Dictionary<string, object>;
+                    if (d == null) continue;
+                    string nm = GetStr(d, "name", "");
+                    if (!string.Equals(nm, "AtkkPing-HeroUI.exe", StringComparison.OrdinalIgnoreCase)) continue;
+                    string u2 = GetStr(d, "browser_download_url", "");
+                    if (u2.Length == 0) continue;
+                    assetUrl = u2;
+                    long sz;
+                    if (long.TryParse(GetStr(d, "size", "0"), out sz)) assetSize = sz;
+                    string dig = GetStr(d, "digest", "").Trim();
+                    if (dig.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)) dig = dig.Substring(7);
+                    sha256 = dig.Trim().ToLowerInvariant();
+                    break;
+                }
+            }
+            if (assetUrl.Length == 0 || !IsSha256Hex(sha256))
+                throw new Exception("官方 Release 缺少 exe 资产或 SHA-256 摘要。");
+        }
+
+        private static bool IsSha256Hex(string s)
+        {
+            if (s == null || s.Length != 64) return false;
+            foreach (char c in s)
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+            return true;
+        }
+
         public void CheckUpdateAsync(string requestId)
         {
             string rid = requestId == null ? "" : requestId;
             Thread t = new Thread(delegate()
             {
                 var res = new Dictionary<string, object> { { "requestId", rid }, { "current", Version() } };
-                string tag = "", assetUrl = "", source = "";
-                long assetSize = 0, assetLen = 0;
+                string tag = "", assetUrl = "", source = "", sha256 = "", pageUrl = "";
+                long assetSize = 0;
                 var errors = new List<string>();
                 try
                 {
-                    tag = FetchLatestVersion(out assetUrl, out assetSize, out source);
+                    FetchOfficialRelease(out tag, out assetUrl, out assetSize, out sha256, out pageUrl);
+                    source = "github-api";
                 }
                 catch (Exception ex0)
                 {
-                    errors.Add("版本文件 " + ex0.Message);
+                    errors.Add("官方 Release " + ex0.Message);
                     try
                     {
                         tag = LatestTagViaRedirect(out assetUrl, out assetSize);
@@ -991,14 +1040,11 @@ namespace AtkkPingHeroUI
                         errors.Add("latest 重定向 " + ex1.Message);
                         try
                         {
-                            string pageUrl;
-                            tag = LatestTagViaApi(out assetUrl, out assetSize, out pageUrl);
-                            res["url"] = pageUrl;
-                            source = "api";
+                            tag = FetchLatestVersion(out assetUrl, out assetSize, out source);
                         }
                         catch (Exception ex2)
                         {
-                            errors.Add("GitHub API " + ex2.Message);
+                            errors.Add("版本镜像 " + ex2.Message);
                             res["ok"] = false;
                             res["error"] = string.Join("；", errors.ToArray());
                             UpdLog("check FAIL " + res["error"]);
@@ -1007,20 +1053,20 @@ namespace AtkkPingHeroUI
                         }
                     }
                 }
-                if (assetUrl.Length == 0)
-                {
-                    /* 资产名被改过时，按 tag 拼默认地址，HEAD 一次确认存在 */
-                    assetUrl = "https://github.com/dekaron9989-code/AtkkPing-HeroUI/releases/download/v" + tag + "/AtkkPing-HeroUI.exe";
-                }
-                assetLen = assetSize;
                 res["ok"] = true;
                 res["latest"] = tag;
-                if (!res.ContainsKey("url")) res["url"] = "https://github.com/dekaron9989-code/AtkkPing-HeroUI/releases/tag/v" + tag;
+                res["url"] = pageUrl.Length > 0 ? pageUrl : ("https://github.com/dekaron9989-code/AtkkPing-HeroUI/releases/tag/v" + tag);
                 res["hasNew"] = CompareVersion(tag, Version()) > 0;
-                res["asset"] = assetUrl;
-                res["assetSize"] = assetLen;
                 res["source"] = source;
-                UpdLog("check ok tag=" + tag + " hasNew=" + res["hasNew"] + " size=" + assetLen + " via " + source);
+                res["assetSize"] = assetSize;
+                /* 只有拿到官方 asset.digest 才允许自动下载；否则引导手动下载，绝不执行未校验的 exe。 */
+                bool verified = sha256.Length > 0 && assetUrl.Length > 0;
+                res["verified"] = verified;
+                res["sha256"] = sha256;
+                res["asset"] = verified ? assetUrl : "";
+                if (!verified && (bool)res["hasNew"])
+                    res["notice"] = "无法获取官方 SHA-256 校验值，已停用自动下载，请到 Releases 页面手动下载。";
+                UpdLog("check ok tag=" + tag + " hasNew=" + res["hasNew"] + " verified=" + verified + " size=" + assetSize + " via " + source);
                 Emit("update", res);
             });
             t.IsBackground = true;
@@ -1105,7 +1151,7 @@ namespace AtkkPingHeroUI
             return got * 1000L / ms;
         }
 
-        private void DownloadOneSource(UpdateSource s, string file, string rid, long expectedSize)
+        private void DownloadOneSource(UpdateSource s, string file, string rid, long expectedSize, string expectedSha256)
         {
             var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(s.Url);
             req.Method = "GET";
@@ -1120,6 +1166,7 @@ namespace AtkkPingHeroUI
             }
             catch { }
 
+            using (var sha = SHA256.Create())
             using (var resp = (System.Net.HttpWebResponse)req.GetResponse())
             using (var rs = resp.GetResponseStream())
             using (var fs = new FileStream(file, FileMode.Create, FileAccess.Write, FileShare.None))
@@ -1134,6 +1181,7 @@ namespace AtkkPingHeroUI
                 while ((n = rs.Read(buf, 0, buf.Length)) > 0)
                 {
                     fs.Write(buf, 0, n);
+                    sha.TransformBlock(buf, 0, n, null, 0);
                     got += n;
                     if (total > 0)
                     {
@@ -1152,19 +1200,31 @@ namespace AtkkPingHeroUI
                 }
                 if (resp.ContentLength > 0 && got < resp.ContentLength)
                     throw new Exception("连接提前结束（" + got + "/" + resp.ContentLength + "）");
+                if (expectedSize > 0 && got != expectedSize)
+                    throw new Exception("文件大小与官方资产不一致（" + got + "/" + expectedSize + "）");
+                sha.TransformFinalBlock(buf, 0, 0);
+                string actual = BitConverter.ToString(sha.Hash).Replace("-", "").ToLowerInvariant();
+                if (!string.Equals(actual, expectedSha256, StringComparison.OrdinalIgnoreCase))
+                    throw new Exception("SHA-256 校验失败，文件已被拒绝");
             }
         }
 
-        public void DownloadUpdateAsync(string url, string requestId)
+        public void DownloadUpdateAsync(string url, string requestId, string sha256, long expectedSize)
         {
             string rid = requestId == null ? "" : requestId;
             string target = (url ?? "").Trim();
+            string wantSha = (sha256 ?? "").Trim().ToLowerInvariant();
             Thread t = new Thread(delegate()
             {
                 var res = new Dictionary<string, object> { { "requestId", rid }, { "current", Version() } };
                 try
                 {
                     if (target.Length == 0) throw new Exception("这个版本没提供 exe 资产，请到 Releases 页面手动下载。");
+                    if (!IsSha256Hex(wantSha))
+                        throw new Exception("缺少官方 SHA-256 校验值，已拒绝自动下载；请从 Releases 页面手动下载并核对校验和。");
+                    if (target.IndexOf("dekaron9989-code/AtkkPing-HeroUI/releases/download/", StringComparison.OrdinalIgnoreCase) < 0
+                        || !target.EndsWith("AtkkPing-HeroUI.exe", StringComparison.OrdinalIgnoreCase))
+                        throw new Exception("下载地址不是本项目的官方 Release 资产，已拒绝。");
                     string dir = Path.Combine(Path.GetTempPath(), "AtkkPingHeroUI_update");
                     Directory.CreateDirectory(dir);
                     string file = Path.Combine(dir, "AtkkPing-HeroUI-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + ".new.exe");
@@ -1179,7 +1239,6 @@ namespace AtkkPingHeroUI
                     }
                     catch { }
 
-                    long expected = 0;
                     var sources = BuildUpdateSources(target);
                     var probes = new List<Thread>();
                     foreach (var s in sources)
@@ -1206,7 +1265,7 @@ namespace AtkkPingHeroUI
                         try
                         {
                             UpdLog("try source " + s.Name);
-                            DownloadOneSource(s, file, rid, expected);
+                            DownloadOneSource(s, file, rid, expectedSize, wantSha);
                             long got = new FileInfo(file).Length;
                             if (got < 1000000L) throw new Exception("只下到 " + got + " 字节，源可能被截断");
                             res["source"] = s.Name;
@@ -1227,6 +1286,7 @@ namespace AtkkPingHeroUI
                     res["ok"] = true;
                     res["file"] = file;
                     res["size"] = len;
+                    res["sha256"] = wantSha;
                 }
                 catch (Exception ex)
                 {
@@ -1241,7 +1301,7 @@ namespace AtkkPingHeroUI
         }
 
         /* 用批处理替换正在运行的 exe 再重启：本进程先退出，脚本等 2 秒后覆盖 */
-        public void ApplyUpdate(string file)
+        public void ApplyUpdate(string file, string sha256)
         {
             try
             {
@@ -1249,6 +1309,17 @@ namespace AtkkPingHeroUI
                 if (string.IsNullOrEmpty(cur) || !File.Exists(cur)) throw new Exception("定位当前程序路径失败");
                 string src = (file ?? "").Trim();
                 if (src.Length == 0 || !File.Exists(src)) throw new Exception("更新包不存在，请重新检查更新");
+                string wantSha = (sha256 ?? "").Trim().ToLowerInvariant();
+                if (wantSha.Length > 0)
+                {
+                    using (var sha = SHA256.Create())
+                    using (var fs = File.OpenRead(src))
+                    {
+                        string actual = BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
+                        if (!string.Equals(actual, wantSha, StringComparison.OrdinalIgnoreCase))
+                            throw new Exception("更新包 SHA-256 校验失败，已拒绝安装");
+                    }
+                }
 
                 UpdLog("apply " + src + " -> " + cur);
                 string bat = Path.Combine(Path.GetTempPath(), "atkk_update_" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".cmd");
@@ -1258,7 +1329,7 @@ namespace AtkkPingHeroUI
                 sb.AppendLine("copy /y \"" + cur + "\" \"" + cur + ".old\" >nul 2>&1");
                 sb.AppendLine("for /l %%i in (1,1,20) do (");
                 sb.AppendLine("  move /y \"" + src + "\" \"" + cur + "\" >nul 2>&1");
-                sb.AppendLine("  if not exist \"" + src + "\" goto done");
+                sb.AppendLine("  if not errorlevel 1 if not exist \"" + src + "\" goto done");
                 sb.AppendLine("  ping -n 2 127.0.0.1 >nul");
                 sb.AppendLine(")");
                 sb.AppendLine(":done");
@@ -1953,8 +2024,43 @@ namespace AtkkPingHeroUI
                     { "rtt", rtt }, { "ttl", ttl }, { "bytes", bytes }, { "size", size },
                     { "status", status }, { "category", category == null ? "" : category }, { "message", message == null ? "" : message }, { "mode", mode }
                 });
-                if (records.Count > RecordCap) records.RemoveRange(0, records.Count - RecordCap);
+                /* 批量淘汰，避免高频探测时每条记录都触发一次 O(n) 数组搬移 */
+                if (records.Count > RecordCap + 512) records.RemoveRange(0, records.Count - RecordCap);
             }
+        }
+
+        internal void CliRecordStats(out int sent, out int ok)
+        {
+            lock (recordsLock)
+            {
+                sent = records.Count;
+                ok = 0;
+                foreach (var r in records)
+                    if (GetStr(r, "category", "") == "ok") ok++;
+            }
+        }
+
+        internal string CliCsvRows()
+        {
+            var sb = new StringBuilder();
+            lock (recordsLock)
+            {
+                foreach (var r in records)
+                {
+                    DateTime ts = r.ContainsKey("time") && r["time"] is DateTime ? (DateTime)r["time"] : DateTime.Now;
+                    sb.AppendLine(string.Join(",", new string[] {
+                        ts.ToString("yyyy-MM-dd HH:mm:ss.fff"),
+                        Convert.ToString(r.ContainsKey("seq") ? r["seq"] : ""),
+                        Convert.ToString(r.ContainsKey("host") ? r["host"] : ""),
+                        Convert.ToString(r.ContainsKey("address") ? r["address"] : ""),
+                        r.ContainsKey("rtt") && r["rtt"] != null ? Convert.ToString(r["rtt"]) : "",
+                        Convert.ToString(r.ContainsKey("status") ? r["status"] : ""),
+                        Convert.ToString(r.ContainsKey("category") ? r["category"] : ""),
+                        (Convert.ToString(r.ContainsKey("message") ? r["message"] : "")).Replace(",", "，").Replace("\r", " ").Replace("\n", " ")
+                    }));
+                }
+            }
+            return sb.ToString();
         }
 
         private void EmitProbeStats(int sent, int received, int timeouts, int errors, int min, int max, double sum, DateTime startedAt, string stopText)
@@ -2247,7 +2353,7 @@ namespace AtkkPingHeroUI
                                 stream = ssl;
                             }
                             string hostHeader = port == (https ? 443 : 80) ? host : host + ":" + port;
-                            string req = "GET " + path + " HTTP/1.1\r\nHost: " + hostHeader + "\r\nUser-Agent: AtkkPing-HeroUI/1.5.2\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+                            string req = "GET " + path + " HTTP/1.1\r\nHost: " + hostHeader + "\r\nUser-Agent: AtkkPing-HeroUI/1.5.3\r\nAccept: */*\r\nConnection: close\r\n\r\n";
                             byte[] reqBytes = Encoding.ASCII.GetBytes(req);
                             var swReq = Stopwatch.StartNew();
                             stream.Write(reqBytes, 0, reqBytes.Length);
@@ -4128,7 +4234,8 @@ namespace AtkkPingHeroUI
                     { "tlsInsecure", insecure }, { "forever", false }
                 };
                 pb.RunHttpHeadless(cfg);
-                return 0;
+                pb.CliRecordStats(out sent, out okCount);
+                sb.Append(pb.CliCsvRows());
             }
             if (mode == "mtr" || mode == "tcptrace" || mode == "udptrace")
             {
@@ -4144,7 +4251,8 @@ namespace AtkkPingHeroUI
                 PingBridge.CliEcho = true;
                 try { pb.RunMtrHeadless(traceCfg); }
                 finally { PingBridge.CliEcho = false; }
-                return 0;
+                pb.CliRecordStats(out sent, out okCount);
+                sb.Append(pb.CliCsvRows());
             }
             else
             {
@@ -4167,6 +4275,12 @@ namespace AtkkPingHeroUI
 
             if (!string.IsNullOrEmpty(outFile))
             {
+                if (!Path.IsPathRooted(outFile))
+                {
+                    string origCwd = Environment.GetEnvironmentVariable("ATKKPING_ORIG_CWD");
+                    if (!string.IsNullOrEmpty(origCwd) && Directory.Exists(origCwd))
+                        outFile = Path.Combine(origCwd, outFile);
+                }
                 try { File.WriteAllText(outFile, sb.ToString(), new UTF8Encoding(true)); Console.WriteLine("已写入 " + outFile); }
                 catch (Exception ex) { Console.Error.WriteLine("写文件失败: " + ex.Message); return 74; }
             }

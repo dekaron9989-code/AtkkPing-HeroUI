@@ -122,7 +122,7 @@ export function MultiPanel() {
 
   const exportText = () => {
     const head = ['目标', '地址', '轮次', '发送', '接收', '丢包%', '最新ms', '平均ms', '最小ms', '最大ms'].join('\t');
-    const body = list.map((r) => [r.host, r.address, r.round, r.sent, r.recv, r.loss.toFixed(2), r.rtt ?? '', r.avg ?? '', r.min ?? '', r.max ?? ''].join('\t')).join('\n');
+    const body = sorted.map((r) => [r.host, r.address, r.round, r.sent, r.recv, r.loss.toFixed(2), r.rtt ?? '', r.avg ?? '', r.min ?? '', r.max ?? ''].join('\t')).join('\n');
     atkk.exportAny(`${head}\n${body}`, `AtkkPing-multi-${Date.now()}.txt`, '文本文件|*.txt|CSV 文件|*.csv|所有文件|*.*')
       .then((r) => addToast({ title: r.ok ? '已导出' : '导出失败', description: r.ok ? r.path : r.error, color: r.ok ? 'success' : 'danger', timeout: 2600 }));
   };

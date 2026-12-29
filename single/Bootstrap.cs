@@ -22,10 +22,10 @@ namespace AtkkPingHeroUI.SingleFile
                 hash = BitConverter.ToString(sha.ComputeHash(exeBytes)).Replace("-", "").Substring(0, 12);
 
             string exeDir = Path.GetDirectoryName(asm.Location);
+            string localRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AtkkPingHeroUI");
             string[] candidates = new string[]
             {
-                Path.Combine(Path.GetTempPath(), "AtkkPingHeroUI_" + hash),
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AtkkPingHeroUI_" + hash),
+                Path.Combine(localRoot, "runtime_" + hash),
                 Path.Combine(exeDir, ".atkkping_runtime")
             };
             string dir = null;
@@ -33,7 +33,15 @@ namespace AtkkPingHeroUI.SingleFile
             {
                 try
                 {
+                    /* 拒绝 junction / 符号链接目录：可预测哈希目录若被共享机器上的其他用户预建，
+                       直接释放 DLL 会变成任意路径写入与 DLL 劫持。 */
+                    if (Directory.Exists(c))
+                    {
+                        FileAttributes existing = File.GetAttributes(c);
+                        if ((existing & FileAttributes.ReparsePoint) != 0) continue;
+                    }
                     Directory.CreateDirectory(c);
+                    if ((File.GetAttributes(c) & FileAttributes.ReparsePoint) != 0) continue;
                     string probe = Path.Combine(c, ".write_test");
                     File.WriteAllText(probe, "ok");
                     File.Delete(probe);
@@ -46,18 +54,24 @@ namespace AtkkPingHeroUI.SingleFile
 
             try
             {
-                string tempRoot = Path.GetTempPath();
                 string currentName = Path.GetFileName(dir);
-                foreach (var old in Directory.GetDirectories(tempRoot, "AtkkPingHeroUI_*"))
+                foreach (var old in Directory.GetDirectories(localRoot, "runtime_*"))
                 {
                     if (!string.Equals(Path.GetFileName(old), currentName, StringComparison.OrdinalIgnoreCase))
                     {
-                        try { Directory.Delete(old, true); } catch { }
+                        try
+                        {
+                            if ((File.GetAttributes(old) & FileAttributes.ReparsePoint) == 0)
+                                Directory.Delete(old, true);
+                        }
+                        catch { }
                     }
                 }
             }
             catch { }
 
+            string dirFull = Path.GetFullPath(dir);
+            if (!dirFull.EndsWith(Path.DirectorySeparatorChar.ToString())) dirFull += Path.DirectorySeparatorChar;
             foreach (string name in asm.GetManifestResourceNames())
             {
                 string rel = name;
@@ -65,6 +79,8 @@ namespace AtkkPingHeroUI.SingleFile
                     rel = rel.Substring(4);
                 rel = rel.Replace('/', Path.DirectorySeparatorChar);
                 string target = Path.Combine(dir, rel);
+                if (!Path.GetFullPath(target).StartsWith(dirFull, StringComparison.OrdinalIgnoreCase))
+                    throw new UnauthorizedAccessException("非法资源路径：" + rel);
                 var parent = Path.GetDirectoryName(target);
                 if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
                 using (var src = asm.GetManifestResourceStream(name))
@@ -75,6 +91,9 @@ namespace AtkkPingHeroUI.SingleFile
             }
 
             Environment.SetEnvironmentVariable("ATKKPING_ROOT", dir);
+            /* 记录调用方原始工作目录：CLI 的 -o 相对路径应落在用户启动 exe 的目录，
+               而不是单文件引导器解压后的运行时目录。 */
+            Environment.SetEnvironmentVariable("ATKKPING_ORIG_CWD", Environment.CurrentDirectory);
             Environment.CurrentDirectory = dir;
             SetDllDirectory(dir);
 

@@ -29,9 +29,9 @@ export type BridgeApi = {
   lookupIp: (ip: string) => Promise<any>;
   exportConfig: () => Promise<{ ok: boolean; path?: string; error?: string; canceled?: boolean }>;
   importConfig: () => Promise<{ ok: boolean; path?: string; error?: string; canceled?: boolean }>;
-  checkUpdate: () => Promise<{ ok: boolean; current?: string; latest?: string; hasNew?: boolean; url?: string; asset?: string; assetSize?: number; error?: string }>;
-  downloadUpdate: (url: string) => Promise<{ ok: boolean; file?: string; size?: number; error?: string }>;
-  applyUpdate: (file: string) => void;
+  checkUpdate: () => Promise<{ ok: boolean; current?: string; latest?: string; hasNew?: boolean; url?: string; asset?: string; assetSize?: number; sha256?: string; verified?: boolean; notice?: string; error?: string }>;
+  downloadUpdate: (url: string, sha256?: string, assetSize?: number) => Promise<{ ok: boolean; file?: string; size?: number; sha256?: string; error?: string }>;
+  applyUpdate: (file: string, sha256?: string) => void;
   updTrace: (msg: string) => void;
 };
 
@@ -157,18 +157,18 @@ function createWebView2Bridge(): BridgeApi | null {
     testAlert: () => { try { sync.TestAlert(); } catch { } },
     exportConfig: async () => callAsync('ExportConfigAsync', []),
     importConfig: async () => callAsync('ImportConfigAsync', []),
-    downloadUpdate: (url) => new Promise((resolve) => {
+    downloadUpdate: (url, sha256, assetSize) => new Promise((resolve) => {
       const fn = (sync as any).DownloadUpdateAsync;
       if (typeof fn !== 'function') { resolve({ ok: false, file: '', error: '当前宿主不支持自动下载' }); return; }
       const rid = 'dl' + (++seq) + '-' + Date.now().toString(36);
       pendingMisc.set(rid, resolve);
-      try { fn.call(sync, url, rid); }
+      try { fn.call(sync, url, rid, sha256 || '', assetSize || 0); }
       catch (err: any) { pendingMisc.delete(rid); resolve({ ok: false, error: (err && err.message) || String(err) }); }
       setTimeout(() => {
         if (pendingMisc.has(rid)) { pendingMisc.delete(rid); resolve({ ok: false, error: '下载超时，请到 Releases 手动下载' }); }
       }, 300000);
     }),
-    applyUpdate: (file) => { const fn = (sync as any).ApplyUpdate; if (typeof fn === 'function') fn.call(sync, file); },
+    applyUpdate: (file, sha256) => { const fn = (sync as any).ApplyUpdate; if (typeof fn === 'function') fn.call(sync, file, sha256 || ''); },
     updTrace: (msg) => { try { const fn = (sync as any).UpdTrace; if (typeof fn === 'function') fn.call(sync, msg); } catch { } },
     checkUpdate: () => new Promise((resolve) => {
       const fn = (sync as any).CheckUpdateAsync;
@@ -209,7 +209,7 @@ export const atkk: BridgeApi = window.atkk || createWebView2Bridge() || ({
   exeDir: async () => '',
   openLogFolder: async () => '',
   getLocalIp: async () => '127.0.0.1',
-  getVersion: async () => '1.4.0',
+  getVersion: async () => '1.5.3',
   getInterfaces: async () => [],
   getGateway: async () => '192.168.1.1',
   isAdmin: async () => false,

@@ -35,10 +35,10 @@ export const motion: any = new Proxy({}, {
   get(_target, tag: string) { return makeTag(tag); },
 });
 
-export function AnimatePresence(props: { children?: React.ReactNode }) {
+export function AnimatePresence(props: { children?: React.ReactNode; [key: string]: any }) {
   return <>{props.children}</>;
 }
 
-export function MotionConfig(props: { children?: React.ReactNode }) {
+export function MotionConfig(props: { children?: React.ReactNode; [key: string]: any }) {
   return <>{props.children}</>;
 }

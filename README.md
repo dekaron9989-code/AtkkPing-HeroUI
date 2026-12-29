@@ -4,15 +4,15 @@ ATKKPING（原 `丢包测试.exe` / `AtkkPingβ6`）的界面重制版：保留�
 
 七个页签：**ICMP Ping / Tracert / 多目标 / TCP / HTTP(S) / 网段 / 批量**，另有 IP 归属地查询、托盘迷你面板、阈值告警、会话保存、HTML 报告、配置导入导出与命令行模式。需要 Windows 10/11 x64。
 
-![界面预览](docs/preview-v133.png)
+![界面预览](docs/preview-v142-fast.png)
 
-![多目标并行监控](docs/preview-v140-multi.png)
+![Tracert 逐跳追踪](docs/shot-tracert.png)
 
 ## 下载
 
-到 [Releases](https://github.com/dekaron9989-code/AtkkPing-HeroUI/releases/latest) 下载 **`AtkkPing-HeroUI.exe`**（单文件绿色版，约 2.4 MB），双击即用。
+到 [Releases](https://github.com/dekaron9989-code/AtkkPing-HeroUI/releases/latest) 下载 **`AtkkPing-HeroUI.exe`**（单文件绿色版，约 2.4 MB），双击即用。程序内置自动更新，会读取 GitHub Release 资产自带的 `sha256:` 摘要并在覆盖 exe 前校验，校验失败即拒绝安装；也可手动下载后按 Release 正文的 SHA-256 核对。
 
-程序启动时把内嵌资源释放到 `%TEMP%\AtkkPingHeroUI_<hash>` 再加载；配置在 `%APPDATA%\AtkkPingHeroUI\settings.json`，Ping 日志与导出默认在 `%LOCALAPPDATA%\AtkkPingHeroUI\logs`，升级不会丢。
+程序启动时把内嵌资源释放到 `%LOCALAPPDATA%\AtkkPingHeroUI\runtime_<hash>` 再加载（拒绝 junction / 符号链接目录）；配置在 `%APPDATA%\AtkkPingHeroUI\settings.json`，Ping 日志与导出默认在 `%LOCALAPPDATA%\AtkkPingHeroUI\logs`，升级不会丢。
 
 ## 功能
 
@@ -38,6 +38,8 @@ ATKKPING（原 `丢包测试.exe` / `AtkkPingβ6`）的界面重制版：保留�
 - **命令行**：`AtkkPing-HeroUI.exe --cli -h 223.5.5.5 -n 10 -m icmp|mtr|http|https -o out.csv`，返回码 0 成功 / 2 不可达 / 64 参数错误
 
 ## 更新日志
+
+**v1.5.3** — 安全与稳定性修复：自动更新改为以 GitHub `releases/latest` 资产 `digest` 为唯一校验依据，下载流式计算 SHA-256 并在覆盖前复核，拒绝未校验的第三方镜像产物；版本检查优先官方 API，拿不到摘要时停用自动下载并提示手动下载；引导器改用 `%LOCALAPPDATA%` 运行时目录并拒绝重解析点；CLI 的 `http/https/mtr` 模式补齐 `-o` CSV 与返回码 0/2；前端数据量范围与宿主统一为 1–1472；MTR HTML 导出转义、多目标导出按当前排序；修正程序清单与界面内残留版本号；补齐 CI 构建配置与 TypeScript 配置。
 
 **v1.5.2** — 检查更新改为多源并发取版本（直连 + gh-proxy / proxy.v2gh / ghproxy.net / ghfast / 99z / 030101），下载前自动测速并按速度换源；修 TLS 与系统代理未生效导致的更新超时。
 
@@ -109,7 +111,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build-single.ps1
 
 `pnpm dev` 可起 Vite 调前端样式，但探测功能依赖 C# 宿主，完整功能请跑构建后的 exe。
 
-CI 流水线在 `ci/build.yml`（安装依赖 → 类型检查（非阻塞）→ 构建单文件 exe → 命令行冒烟测试 → 上传产物）。OAuth App 令牌默认没有 `workflow` 权限，推不进 `.github/workflows`，需要把它复制到 `.github/workflows/build.yml` 再提交，或在令牌上补 `workflow` scope。
+CI 流水线模板在 `ci/build.yml`（`pnpm install --frozen-lockfile` → 阻塞式 `tsc --noEmit` → 构建单文件 exe → ICMP/HTTP 命令行冒烟测试 → 输出 SHA-256 → 上传产物）。GitHub 只执行 `.github/workflows/` 下的文件；当前维护者的 OAuth 令牌没有 `workflow` scope，推送工作流文件会被 GitHub 拒绝，需要复制到 `.github/workflows/build.yml` 后在网页提交，或为令牌补 `workflow` scope 再启用。
 
 ## 配置与日志
 

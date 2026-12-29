@@ -326,7 +326,7 @@ export default function App() {
   const updBusy = useRef(false);
   const [upd, setUpd] = useState<{ phase: 'check' | 'down' | 'apply' | 'err'; pct: number; ver: string; msg?: string; speed?: number; src?: string } | null>(null);
   const [localIp, setLocalIp] = useState('127.0.0.1');
-  const [version, setVersion] = useState('1.3.3');
+  const [version, setVersion] = useState('1.5.3');
   const [logPath, setLogPath] = useState('');
   const [isAdmin, setIsAdmin] = useState<boolean | null>(null);
   const [permissionMsg, setPermissionMsg] = useState('');
@@ -784,12 +784,12 @@ export default function App() {
     }
     if (!r.asset) {
       updBusy.current = false;
-      setUpd({ phase: 'err', pct: 0, ver: r.latest || '', msg: '该 Release 没有 exe 资产，请到 Releases 页面手动下载' });
+      setUpd({ phase: 'err', pct: 0, ver: r.latest || '', msg: r.notice || '该 Release 没有可校验的 exe 资产，请到 Releases 页面手动下载并核对 SHA-256' });
       return;
     }
 
     setUpd({ phase: 'down', pct: 0, ver: r.latest || '' });
-    const d = await atkk.downloadUpdate(r.asset);
+    const d = await atkk.downloadUpdate(r.asset, r.sha256, r.assetSize);
     atkk.updTrace(`download ok=${d.ok} file=${d.file || ''} size=${d.size || 0} err=${d.error || ''}`);
     if (!d.ok || !d.file) {
       updBusy.current = false;
@@ -799,7 +799,7 @@ export default function App() {
 
     setUpd({ phase: 'apply', pct: 100, ver: r.latest || '' });
     await new Promise((res) => setTimeout(res, 900));
-    atkk.applyUpdate(d.file);
+    atkk.applyUpdate(d.file, r.sha256);
   }, []);
 
   /* 菜单点外部关闭：用 document 捕获监听，而不是铺一层全屏遮罩——
@@ -958,7 +958,7 @@ export default function App() {
         <div className="flex items-center gap-1.5">
           <div className={`mr-1.5 flex items-center gap-1.5 rounded-full border px-2.5 py-[3px] text-[11.5px] font-medium transition-colors ${
             status === 'running' ? 'border-blue-200 bg-blue-50 text-blue-600' : 'border-slate-200 bg-white text-slate-500'}`}>
-            <span className={`h-1.5 w-1.5 rounded-full ${status === 'running' ? 'bg-blue-500 animate-pulse' : status === 'stopped' ? 'bg-amber-400' : 'bg-emerald-400'}`} />
+            <span className={`h-1.5 w-1.5 rounded-full ${status === 'running' ? 'bg-blue-500' : status === 'stopped' ? 'bg-amber-400' : 'bg-emerald-400'}`} />
             {status === 'running' ? (mode === 'icmp' ? `探测中 #${stats.sent}` : `探测中 · ${mode === 'http' ? 'HTTP' : mode.toUpperCase()}`) : status === 'stopped' ? '已停止' : '就绪'}
           </div>
           <div className="mr-1.5 flex items-center rounded-xl border border-slate-200/80 bg-white/80 p-0.5">
@@ -1337,7 +1337,7 @@ export default function App() {
           <button className="h-8 rounded-lg px-4 text-[13px] text-slate-500 hover:bg-slate-100" onClick={() => setModal(null)}>取消</button>
           <button className="h-8 rounded-lg bg-blue-600 px-5 text-[13px] font-semibold text-white hover:bg-blue-700" onClick={() => {
             if (config.dataSizeMode !== 'fixed') {
-              if (config.rangeFrom < 1 || config.rangeTo > 999) { addToast({ title: '范围需在 1 ~ 999 字节之间', color: 'warning', timeout: 2200 }); return; }
+              if (config.rangeFrom < 1 || config.rangeTo > 1472) { addToast({ title: '范围需在 1 ~ 1472 字节之间', color: 'warning', timeout: 2200 }); return; }
               if (config.rangeFrom >= config.rangeTo) { addToast({ title: '起始字节必须小于结束字节', color: 'warning', timeout: 2200 }); return; }
             }
             setModal(null);
@@ -1354,9 +1354,9 @@ export default function App() {
             <div className="flex flex-col gap-2">
               <div className="flex items-center gap-1 text-[12.5px] text-slate-600">
                 <span>从</span>
-                <TinyNum value={config.rangeFrom} onChange={(v) => patch({ rangeFrom: v })} min={1} max={999} disabled={config.dataSizeMode === 'fixed'} w="w-[64px]" />
+                <TinyNum value={config.rangeFrom} onChange={(v) => patch({ rangeFrom: v })} min={1} max={1472} disabled={config.dataSizeMode === 'fixed'} w="w-[64px]" />
                 <span>字节 到</span>
-                <TinyNum value={config.rangeTo} onChange={(v) => patch({ rangeTo: v })} min={1} max={999} disabled={config.dataSizeMode === 'fixed'} w="w-[64px]" />
+                <TinyNum value={config.rangeTo} onChange={(v) => patch({ rangeTo: v })} min={1} max={1472} disabled={config.dataSizeMode === 'fixed'} w="w-[64px]" />
                 <span>字节</span>
               </div>
               <div className="flex items-center gap-1.5 text-[12.5px] text-slate-600">
@@ -1392,7 +1392,7 @@ export default function App() {
         </>}>
         <div className="flex items-center justify-between">
           <span className="text-[13px] font-medium text-slate-700">启用 Ping 日志</span>
-          <Chk checked={config.logSettings.enabled} onChange={(v) => patchNested('logSettings', { enabled: v })}>写入程序目录</Chk>
+          <Chk checked={config.logSettings.enabled} onChange={(v) => patchNested('logSettings', { enabled: v })}>写入 %LOCALAPPDATA%\AtkkPingHeroUI\logs</Chk>
         </div>
         <div className="my-2 h-px bg-slate-100" />
         <div className="flex items-center gap-1.5 text-[12.5px] text-slate-600">

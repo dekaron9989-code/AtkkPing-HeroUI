@@ -16,13 +16,15 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Install deps
-        run: npm install --no-audit --no-fund
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
 
-      # 类型检查暂不阻塞构建：先把报告跑出来，摸干净了再改成硬失败。
-      - name: Typecheck (non-blocking)
-        continue-on-error: true
-        run: npx --no-install tsc --noEmit
+      - name: Install deps
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm run typecheck
 
       - name: Build single-file exe
         shell: powershell
@@ -31,8 +33,15 @@ jobs:
       - name: Smoke test CLI
         shell: powershell
         run: |
-          .\dist\AtkkPing-HeroUI.exe --cli -h 127.0.0.1 -n 2 -m icmp
-          if ($LASTEXITCODE -ne 0) { throw "CLI exit $LASTEXITCODE" }
+          .\dist\AtkkPing-HeroUI.exe --cli -h 127.0.0.1 -n 2 -m icmp -o smoke-icmp.csv
+          if ($LASTEXITCODE -ne 0) { throw "CLI icmp exit $LASTEXITCODE" }
+          .\dist\AtkkPing-HeroUI.exe --cli -h 127.0.0.1 -n 1 -m http -p 1 -o smoke-http.csv
+          if ($LASTEXITCODE -ne 0) { throw "CLI http exit $LASTEXITCODE" }
+          if (-not (Test-Path smoke-http.csv)) { throw 'CLI -o did not write CSV for http mode' }
+
+      - name: Print SHA-256
+        shell: powershell
+        run: Get-FileHash .\dist\AtkkPing-HeroUI.exe -Algorithm SHA256 | Format-List
 
       - uses: actions/upload-artifact@v4
         with:
