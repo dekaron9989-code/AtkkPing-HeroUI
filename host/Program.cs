@@ -1310,7 +1310,8 @@ namespace AtkkPingHeroUI
                 string src = (file ?? "").Trim();
                 if (src.Length == 0 || !File.Exists(src)) throw new Exception("更新包不存在，请重新检查更新");
                 string wantSha = (sha256 ?? "").Trim().ToLowerInvariant();
-                if (wantSha.Length > 0)
+                if (!IsSha256Hex(wantSha))
+                    throw new Exception("缺少官方 SHA-256 校验值，已拒绝安装未校验的更新包");
                 {
                     using (var sha = SHA256.Create())
                     using (var fs = File.OpenRead(src))
