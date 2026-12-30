@@ -27,10 +27,10 @@ html, body, #root {
   display: flex;
   flex-direction: column;
   isolation: isolate;
-  background:
+  background: var(--atkk-page-bg,
     radial-gradient(560px 320px at 8% -6%, rgba(22,119,255,0.12), transparent 62%),
     radial-gradient(520px 340px at 96% 4%, rgba(124,58,237,0.10), transparent 62%),
-    linear-gradient(180deg, #f7f9fd 0%, #eef3fa 100%);
+    linear-gradient(180deg, #f7f9fd 0%, #eef3fa 100%));
 }
 
 .app-shell::before {
@@ -42,6 +42,64 @@ html, body, #root {
   background-image: radial-gradient(rgba(100,116,139,0.14) 0.7px, transparent 0.7px);
   background-size: 18px 18px;
   mask-image: radial-gradient(ellipse 90% 70% at 50% 20%, #000 30%, transparent 100%);
+}
+
+/* ============ v2 主题背景（琥珀 / 青瓷） ============
+   琥珀光条是静态的：repeating-conic-gradient + radial mask，不挂任何
+   animation / transition / @keyframes，用户明确要求取消光条动画。
+   青瓷是两道静态径向渐变。两版只换背景，不动布局与功能。 */
+html[data-theme="amber"] .app-shell::before {
+  background-image:
+    repeating-conic-gradient(from -18deg at 78% -12%, rgba(255,255,255,0.20) 0 7deg, transparent 7deg 16deg);
+  background-size: auto;
+  -webkit-mask-image: radial-gradient(ellipse 90% 62% at 78% 0%, #000 0%, transparent 72%);
+  mask-image: radial-gradient(ellipse 90% 62% at 78% 0%, #000 0%, transparent 72%);
+  animation: none;
+  transition: none;
+}
+html[data-theme="celadon"] .app-shell::before {
+  background-image:
+    radial-gradient(520px 300px at 88% -6%, rgba(14,92,70,0.14), transparent 62%),
+    radial-gradient(480px 300px at -8% 30%, rgba(185,151,79,0.12), transparent 62%);
+  background-size: auto;
+  -webkit-mask-image: none;
+  mask-image: none;
+  animation: none;
+  transition: none;
+}
+
+/* 主表面走 --atkk-* 变量（theme.ts 写入），回退原值 */
+html[data-theme="amber"] body, html[data-theme="celadon"] body,
+html[data-theme="amber"] #root, html[data-theme="celadon"] #root {
+  background: var(--atkk-bg);
+  color: var(--atkk-ink);
+}
+html[data-theme="amber"] .glass-card, html[data-theme="celadon"] .glass-card {
+  background: var(--atkk-surface);
+  border-color: var(--atkk-line);
+}
+html[data-theme="amber"] .titlebar, html[data-theme="celadon"] .titlebar {
+  background: var(--atkk-surface2);
+  border-bottom-color: var(--atkk-line);
+}
+html[data-theme="amber"] .stat-tile, html[data-theme="celadon"] .stat-tile {
+  background: var(--atkk-surface2);
+  border-color: var(--atkk-line);
+}
+html[data-theme="amber"] .console-panel, html[data-theme="celadon"] .console-panel {
+  background: var(--atkk-inset);
+  border-color: var(--atkk-line);
+}
+html[data-theme="amber"] .section-caption, html[data-theme="celadon"] .section-caption {
+  color: var(--atkk-accent);
+}
+html[data-theme="amber"] .hero-card, html[data-theme="celadon"] .hero-card {
+  background: var(--atkk-surface);
+  border-color: var(--atkk-line2);
+}
+html[data-theme="amber"] .action-btn, html[data-theme="celadon"] .action-btn {
+  background: var(--atkk-btn-grad);
+  color: var(--atkk-btn-ink);
 }
 
 .spotlight {
@@ -84,11 +142,7 @@ html, body, #root {
   opacity: 0;
   transition: opacity 0.3s ease;
 }
-.glass-card:hover::after { opacity: 1; animation: card-sheen 1.5s ease-out; }
-@keyframes card-sheen {
-  0% { background-position: 130% 0; }
-  100% { background-position: -130% 0; }
-}
+.glass-card:hover::after { opacity: 1; }
 
 .hero-card {
   background: linear-gradient(135deg, #ffffff 0%, #fbfdff 48%, #e9f4ff 100%);
@@ -125,9 +179,7 @@ html, body, #root {
   position: relative;
   padding: 1.5px;
   border-radius: 11px;
-  background: conic-gradient(from 0deg, #3b82f6, #06b6d4, #6366f1, #8b5cf6, #3b82f6);
-  background-size: 200% 200%;
-  animation: stage-spin 4s linear infinite;
+  background: var(--atkk-btn-grad, conic-gradient(from 0deg, #3b82f6, #06b6d4, #6366f1, #8b5cf6, #3b82f6));
   box-shadow: 0 6px 18px -6px rgba(22,119,255,0.55);
   overflow: hidden;
   transition: transform 0.18s cubic-bezier(0.22,1,0.36,1), box-shadow 0.2s ease;
@@ -138,8 +190,6 @@ html, body, #root {
   background: conic-gradient(from 0deg, #fb7185, #f97316, #f43f5e, #fb7185);
   box-shadow: 0 6px 18px -6px rgba(244,63,94,0.55);
 }
-@keyframes stage-spin { 0% { background-position: 0% 50%; } 100% { background-position: 200% 50%; } }
-
 .action-btn {
   position: relative;
   width: 100%;
@@ -232,8 +282,8 @@ html, body, #root {
   background: rgba(148,163,184,0.28);
   transition: all 0.25s ease;
 }
-.packet-dot.ok { background: #22c55e; box-shadow: 0 0 6px rgba(34,197,94,0.65); }
-.packet-dot.bad { background: #f43f5e; box-shadow: 0 0 6px rgba(244,63,94,0.65); }
+.packet-dot.ok { background: var(--atkk-ok, #22c55e); box-shadow: 0 0 6px var(--atkk-ok, #22c55e); }
+.packet-dot.bad { background: var(--atkk-bad, #f43f5e); box-shadow: 0 0 6px var(--atkk-bad, #f43f5e); }
 
 .console-panel {
   font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
@@ -259,15 +309,35 @@ html, body, #root {
   font-variant-numeric: tabular-nums;
 }
 
-/* ============ 动效策略（v1.3.3：界面不带任何动画） ============
-   统一封杀 animation / transition / 平滑滚动：卡片流光、按钮 ripple、
-   HeroUI 弹窗过渡、Spinner 旋转、悬停位移全部变成静态。
-   hover 的边框与配色变化仍然生效，只是瞬间切换、不再补间。 */
-*, *::before, *::after {
+/* ============ 动效策略（v2：分级动效，替代 v1.3.3 全局封杀） ============
+   html[data-motion="off"] = v1.3.3 零动画模式（默认的回退，也是系统
+   “减弱动效”开启时的状态）。
+   html[data-motion="light"]（默认）：只允许 transform / opacity 的轻量
+   动效，时长 120–180ms；运行指示 1.6s 脉冲、数据包圆点 0.25s 淡入。
+   高频探测（最快 Ping）时 App.tsx 会把 data-motion 置为 off 自动降级。
+   琥珀光条不在此列：它在任何模式下都是静态的，见上方的主题背景注释。 */
+html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="off"] *::after {
   animation: none !important;
   animation-duration: 0s !important;
   transition: none !important;
   scroll-behavior: auto !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+html[data-motion="light"] .live-dot { animation: live-pulse 1.6s ease-out infinite; }
+@keyframes live-pulse {
+  0% { box-shadow: 0 0 0 0 rgba(34,197,94,0.45); }
+  100% { box-shadow: 0 0 0 7px rgba(34,197,94,0); }
+}
+html[data-motion="light"] .packet-dot.new { animation: dot-pop 0.25s ease-out; }
+@keyframes dot-pop { from { opacity: 0.2; transform: scale(0.5); } to { opacity: 1; transform: scale(1); } }
+html[data-motion="light"] .action-stage:active { transform: scale(0.985); }
+html[data-motion="light"] .app-shell,
+html[data-motion="light"] .glass-card,
+html[data-motion="light"] .titlebar,
+html[data-motion="light"] .stat-tile {
+  transition: background-color 0.3s ease, color 0.3s ease, border-color 0.3s ease;
 }
 
 /* 卡片右上角那道流光只在 hover 时淡入，动画关掉后会变成一块死白，直接不要 */

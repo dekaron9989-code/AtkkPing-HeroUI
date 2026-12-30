@@ -207,6 +207,13 @@ namespace AtkkPingHeroUI
         private readonly object geoLock = new object();
         private DateTime lastAlertAt = DateTime.MinValue;
 
+        /* 告警自动导出用的最近日志行环形缓冲：Emit("line") 经过这里时顺手记一笔，
+           告警触发后取最后 N 行写文件。容量 1000 行，只存文本 + 时间，不含任何
+           webhook 地址 / token（日志行本身也不含）。 */
+        private readonly List<KeyValuePair<DateTime, string>> recentLogLines = new List<KeyValuePair<DateTime, string>>();
+        private readonly object recentLogLock = new object();
+        private const int RecentLogCap = 1000;
+
         public PingBridge(MainForm form)
         {
             NetBootstrap.EnableModernTls();
@@ -407,28 +414,48 @@ namespace AtkkPingHeroUI
             if (rttHit) parts.Add("平均延迟 " + avgMs.ToString("F0") + "ms（阈值 " + rttLimit.ToString("F0") + "ms）");
             string msg = string.Join("，", parts.ToArray());
 
+            /* 告警自动导出：这里已过连续命中 + 冷却两道关，只在真正发告警时导出一次，
+               不会因频繁触发而刷文件。exportLines <= 0 时关闭导出。 */
+            string logFile = ExportAlertLogSlice(alertCfg, title, msg, host);
+
             Emit("alert", new Dictionary<string, object>
             {
                 { "title", title }, { "message", msg }, { "mode", mode }, { "host", host },
-                { "loss", Math.Round(lossPct, 1) }, { "avg", Math.Round(avgMs, 1) }, { "time", Ts(DateTime.Now) }
+                { "loss", Math.Round(lossPct, 1) }, { "avg", Math.Round(avgMs, 1) }, { "time", Ts(DateTime.Now) },
+                { "logFile", logFile }
             });
             if (form != null) form.NotifyAlert(title, msg);
 
-            string hook = GetStr(alertCfg, "webhook", "").Trim();
-            if (hook.Length > 8)
-            {
-                string payload = json.Serialize(new Dictionary<string, object>
-                {
-                    { "title", title }, { "message", msg }, { "mode", mode }, { "host", host },
-                    { "loss", Math.Round(lossPct, 1) }, { "avg", Math.Round(avgMs, 1) },
-                    { "time", DateTime.Now.ToString("s") }
-                });
-                System.Threading.Tasks.Task.Factory.StartNew(delegate { PostJson(hook, payload); });
-            }
+            /* 通用 webhook（原有行为）+ 所选通道（钉钉 / 企业微信 / Telegram），
+               均在后台线程发，不阻塞探测循环；失败只记 host.log（地址已脱敏）。 */
+            SendAlertChannels(alertCfg, title, msg, mode, host, lossPct, avgMs, logFile);
         }
 
         private static void PostJson(string url, string payload)
         {
+            string ignored;
+            PostJsonOk(url, payload, out ignored);
+        }
+
+        /* 告警通道的 URL / token 绝不能进日志：URL 只留 scheme://host，
+           token 只留前 4 个字符，其余打码。 */
+        private static string MaskSecret(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            try
+            {
+                Uri u;
+                if (Uri.TryCreate(s, UriKind.Absolute, out u) && (u.Scheme == "http" || u.Scheme == "https"))
+                    return u.Scheme + "://" + u.Host + "/***";
+            }
+            catch { }
+            return s.Length <= 4 ? "***" : s.Substring(0, 4) + "***";
+        }
+
+        /* 返回 true = 收到 2xx；false 时 error 为不含 URL 的错误摘要，供测试发送回显。 */
+        private static bool PostJsonOk(string url, string payload, out string error)
+        {
+            error = null;
             try
             {
                 var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
@@ -438,9 +465,168 @@ namespace AtkkPingHeroUI
                 byte[] bytes = Encoding.UTF8.GetBytes(payload);
                 req.ContentLength = bytes.Length;
                 using (var s = req.GetRequestStream()) s.Write(bytes, 0, bytes.Length);
-                using (var resp = (System.Net.HttpWebResponse)req.GetResponse()) { }
+                using (var resp = (System.Net.HttpWebResponse)req.GetResponse())
+                {
+                    int code = (int)resp.StatusCode;
+                    if (code < 200 || code >= 300) { error = "HTTP " + code; return false; }
+                }
+                return true;
             }
-            catch { }
+            catch (System.Net.WebException wex)
+            {
+                var hresp = wex.Response as System.Net.HttpWebResponse;
+                if (hresp != null)
+                {
+                    try { hresp.Close(); } catch { }
+                    error = "HTTP " + (int)hresp.StatusCode;
+                }
+                else if (wex.Status == System.Net.WebExceptionStatus.Timeout) error = "连接超时（6s）";
+                else error = wex.Message;
+                return false;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        /* ---------------- 告警通道：通用 Webhook / 钉钉 / 企业微信 / Telegram ----------------
+           配置全部落在 Config.alert（settings.json），不硬编码、不打日志原文。
+           - generic:  原有行为，POST JSON {title,message,mode,host,loss,avg,time[,logFile]} 到 alert.webhook。
+           - dingtalk: POST markdown 到 alert.dingtalkUrl（钉钉自定义机器人 webhook）。
+           - wecom:    POST markdown 到 alert.wecomUrl（企业微信群机器人 webhook）。
+           - telegram: POST 到 https://api.telegram.org/bot<token>/sendMessage，
+                       用 alert.telegramBotToken + alert.telegramChatId（不是单个 URL，
+                       因为 Bot API 的地址里就含 token，且收件方 chat_id 必须单独给）。
+           发送规则：alert.webhook 配了就总发（保持老行为）；dingtalk/wecom/telegram
+           三者只发 alert.channel 选中的那一个，三个地址可以都存着，随时切换。
+           注意：钉钉机器人若开启了“关键词”安全设置，消息正文必须含关键词
+           （默认标题含“告警”二字）；若开启加签（secret），本实现不做签名，
+           需把机器人安全设置改成“关键词 / IP 白名单”才能收到。
+           UNTESTED：以下四个通道均未用真实 webhook 实测（无可用地址，不伪造发送），
+           仅按各平台公开文档的 payload 格式实现；拿到真实地址后用前端“测试发送”验证。 */
+        private void SendAlertChannels(Dictionary<string, object> alertCfg, string title, string msg, string mode, string host, double lossPct, double avgMs, string logFile)
+        {
+            string channel = GetStr(alertCfg, "channel", "generic").Trim().ToLowerInvariant();
+            string[] targets = channel == "generic"
+                ? new string[] { "generic" }
+                : new string[] { "generic", channel };
+            foreach (string ch in targets)
+            {
+                string url, body, buildError;
+                if (!TryBuildChannelRequest(ch, alertCfg, title, msg, mode, host, lossPct, avgMs, logFile, false, out url, out body, out buildError)) continue;
+                string u = url, b = body, c = ch;
+                System.Threading.Tasks.Task.Factory.StartNew(delegate
+                {
+                    string err;
+                    if (!PostJsonOk(u, b, out err)) Note("AlertWebhook", c + " " + MaskSecret(u) + " -> " + err);
+                });
+            }
+        }
+
+        /* 按通道拼出 (url, body)。mode == "test" 时不带丢包/延迟明细，只发测试文案。
+           返回 false = 该通道没配地址 / token（buildError 说明缺什么），调用方直接跳过。 */
+        private bool TryBuildChannelRequest(string channel, Dictionary<string, object> alertCfg, string title, string msg, string mode, string host, double lossPct, double avgMs, string logFile, bool test, out string url, out string body, out string error)
+        {
+            url = ""; body = ""; error = null;
+            string timeText = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+            string detail = msg;
+            if (!test)
+            {
+                detail += "\n模式：" + mode + "　目标：" + host
+                    + "\n丢包：" + lossPct.ToString("F1") + "%　平均延迟：" + avgMs.ToString("F0") + " ms"
+                    + "\n时间：" + timeText;
+                if (!string.IsNullOrEmpty(logFile)) detail += "\n日志切片：" + logFile;
+            }
+            else detail += "\n时间：" + timeText;
+
+            if (channel == "generic")
+            {
+                string hook = GetStr(alertCfg, "webhook", "").Trim();
+                if (hook.Length <= 8) { error = "未配置通用 Webhook 地址"; return false; }
+                var payload = new Dictionary<string, object>
+                {
+                    { "title", title }, { "message", msg }, { "mode", mode }, { "host", host },
+                    { "loss", Math.Round(lossPct, 1) }, { "avg", Math.Round(avgMs, 1) },
+                    { "time", DateTime.Now.ToString("s") }
+                };
+                if (!string.IsNullOrEmpty(logFile)) payload["logFile"] = logFile;
+                url = hook;
+                body = json.Serialize(payload);
+                return true;
+            }
+            if (channel == "dingtalk")
+            {
+                string hook = GetStr(alertCfg, "dingtalkUrl", "").Trim();
+                if (hook.Length <= 8) { error = "未配置钉钉机器人 Webhook 地址"; return false; }
+                string text = "### " + title + "\n\n" + detail.Replace("\n", "\n\n");
+                url = hook;
+                body = json.Serialize(new Dictionary<string, object>
+                {
+                    { "msgtype", "markdown" },
+                    { "markdown", new Dictionary<string, object> { { "title", title }, { "text", text } } }
+                });
+                return true;
+            }
+            if (channel == "wecom")
+            {
+                string hook = GetStr(alertCfg, "wecomUrl", "").Trim();
+                if (hook.Length <= 8) { error = "未配置企业微信机器人 Webhook 地址"; return false; }
+                string content = "**" + title + "**\n> " + detail.Replace("\n", "\n> ");
+                url = hook;
+                body = json.Serialize(new Dictionary<string, object>
+                {
+                    { "msgtype", "markdown" },
+                    { "markdown", new Dictionary<string, object> { { "content", content } } }
+                });
+                return true;
+            }
+            if (channel == "telegram")
+            {
+                string token = GetStr(alertCfg, "telegramBotToken", "").Trim();
+                string chatId = GetStr(alertCfg, "telegramChatId", "").Trim();
+                if (token.Length <= 8) { error = "未配置 Telegram Bot Token"; return false; }
+                if (chatId.Length == 0) { error = "未配置 Telegram chat_id"; return false; }
+                url = "https://api.telegram.org/bot" + token + "/sendMessage";
+                body = json.Serialize(new Dictionary<string, object>
+                {
+                    { "chat_id", chatId }, { "text", title + "\n" + detail }
+                });
+                return true;
+            }
+            error = "未知通道：" + channel;
+            return false;
+        }
+
+        /* 告警自动导出：取最近日志行（默认 50 行，alert.exportLines，0 = 关闭）写到
+           %LOCALAPPDATA%\AtkkPingHeroUI\logs\alert-*.log，返回完整路径（失败返回 ""）。
+           只在 MaybeAlert 冷却放行后调用，不会因频繁触发而刷文件。 */
+        private string ExportAlertLogSlice(Dictionary<string, object> alertCfg, string title, string msg, string host)
+        {
+            try
+            {
+                int lines = GetInt(alertCfg, "exportLines", 50);
+                if (lines <= 0) return "";
+                List<KeyValuePair<DateTime, string>> snap;
+                lock (recentLogLock) snap = new List<KeyValuePair<DateTime, string>>(recentLogLines);
+                if (snap.Count == 0) return "";
+                if (snap.Count > lines) snap = snap.GetRange(snap.Count - lines, lines);
+                string file = Path.Combine(LogDir(), "alert-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + "-" + SafeName(host) + ".log");
+                var sb = new StringBuilder();
+                sb.AppendLine(title);
+                sb.AppendLine(msg);
+                sb.AppendLine("时间：" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                sb.AppendLine("---- 最近 " + snap.Count + " 行日志 ----");
+                foreach (var kv in snap) sb.AppendLine(kv.Key.ToString("HH:mm:ss.fff") + " " + kv.Value);
+                File.WriteAllText(file, sb.ToString(), new UTF8Encoding(false));
+                return file;
+            }
+            catch (Exception ex)
+            {
+                Note("AlertExport", ex);
+                return "";
+            }
         }
 
         /* ---------------- IP 归属地查询（多源回退） ----------------
@@ -1387,6 +1573,41 @@ namespace AtkkPingHeroUI
                 "test", "告警测试", 100, 999, 10);
         }
 
+        /* 供前端“测试发送”：按通道同步发一条测试消息，结果走 alertTest 事件回执。
+           不经过 MaybeAlert（不触发提示音 / 托盘 / 冷却 / 日志导出），也不写地址原文进日志。
+           configJson 是前端传来的 Config.alert 对象；channel 不在其中时以传入的 channel 为准。 */
+        public void TestAlertChannelAsync(string channel, string configJson, string requestId)
+        {
+            string rid = requestId ?? "";
+            string ch = (channel ?? "").Trim().ToLowerInvariant();
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                string error = null;
+                bool ok = false;
+                try
+                {
+                    Dictionary<string, object> alertCfg;
+                    try { alertCfg = json.Deserialize<Dictionary<string, object>>(configJson ?? "{}") ?? new Dictionary<string, object>(); }
+                    catch { alertCfg = new Dictionary<string, object>(); }
+                    string url, body, buildError;
+                    if (!TryBuildChannelRequest(ch, alertCfg, "AtkkPing 告警测试", "这是一条告警通道测试消息，通道配置正常。", "test", "告警测试", 0, 0, "", true, out url, out body, out buildError))
+                    {
+                        error = buildError;
+                    }
+                    else
+                    {
+                        ok = PostJsonOk(url, body, out error);
+                        if (!ok) Note("AlertTest", ch + " " + MaskSecret(url) + " -> " + error);
+                    }
+                }
+                catch (Exception ex) { error = ex.Message; }
+                Emit("alertTest", new Dictionary<string, object>
+                {
+                    { "requestId", rid }, { "ok", ok }, { "error", ok ? "" : (error ?? "发送失败") }
+                });
+            });
+        }
+
         public void OpenLogFolder()
         {
             try { Process.Start(new ProcessStartInfo("explorer.exe", "\"" + LogDir() + "\"") { UseShellExecute = true }); } catch { }
@@ -1693,6 +1914,20 @@ namespace AtkkPingHeroUI
 
         private void Emit(string type, object payload)
         {
+            /* 告警日志切片的环形缓冲：放最前面，CLI 模式（form == null）同样记录。 */
+            if (type == "line")
+            {
+                var d0 = payload as Dictionary<string, object>;
+                object ln0;
+                if (d0 != null && d0.TryGetValue("line", out ln0) && ln0 != null)
+                {
+                    lock (recentLogLock)
+                    {
+                        recentLogLines.Add(new KeyValuePair<DateTime, string>(DateTime.Now, Convert.ToString(ln0)));
+                        if (recentLogLines.Count > RecentLogCap) recentLogLines.RemoveRange(0, recentLogLines.Count - RecentLogCap);
+                    }
+                }
+            }
             if (form == null || form.IsDisposed)
             {
                 if (CliEcho && type == "line")

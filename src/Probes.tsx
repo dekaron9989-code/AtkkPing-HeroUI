@@ -7,6 +7,8 @@ import {
 } from 'lucide-react';
 import { atkk } from './bridge';
 import { PaneGrip, useSideWidth, useSort, SortTh, sortList } from './pane';
+import { DiagnosisHint, diagnoseRoute } from './Diagnosis';
+import { TopologyGraph, topologySvg } from './Topology';
 
 type Iface = { name: string; description: string; ip: string };
 type Line = { id: number; line: string; level: string; rtt?: number | null };
@@ -435,6 +437,51 @@ export function SubnetPanel({ localIp }: { localIp: string }) {
   );
 }
 
+/* ======================= SSL 证书到期提醒 ======================= */
+/* 证书剩余天数没有结构化字段，只存在于宿主下发的探测结果行文本里：
+   " | 证书 <颁发者> · 剩余 N 天" / " | 证书 <颁发者> · 已过期 N 天"
+   （host/Program.cs 的 TLS 回调拼出 certText 后缀）。前端从最新一行里用
+   正则解析，不改宿主。分级与 Phase 1 的延迟分级同色系：>30 天正常 emerald /
+   8–30 天提醒 amber / 2–7 天紧急 orange / ≤1 天与已过期严重 rose。 */
+type CertTier = 'ok' | 'warn' | 'urgent' | 'critical' | 'expired';
+type CertInfo = { days: number; issuer: string };
+function parseCertDays(line: string): CertInfo | null {
+  const m = line.match(/证书\s+(.+?)\s*·\s*(剩余\s*(-?\d+)\s*天|已过期\s*(\d+)\s*天)/);
+  if (!m) return null;
+  const days = m[3] !== undefined ? Number(m[3]) : -Number(m[4]);
+  if (!Number.isFinite(days)) return null;
+  return { days, issuer: m[1].trim() };
+}
+function certTier(days: number): CertTier {
+  if (days < 0) return 'expired';
+  if (days <= 1) return 'critical';
+  if (days <= 7) return 'urgent';
+  if (days <= 30) return 'warn';
+  return 'ok';
+}
+function certReminder(c: CertInfo): string {
+  const t = certTier(c.days);
+  if (t === 'expired') return `证书已过期 ${-c.days} 天，请立即更换`;
+  if (t === 'critical') return c.days === 0 ? '证书今天到期，请立即续期' : `证书 ${c.days} 天后到期，请立即续期`;
+  if (t === 'urgent') return `证书 ${c.days} 天后到期，请尽快续期`;
+  if (t === 'warn') return `证书 ${c.days} 天后到期，请安排续期`;
+  return `证书有效，剩余 ${c.days} 天`;
+}
+const CERT_TIER_CLS: Record<CertTier, string> = {
+  ok: 'border-emerald-200 bg-emerald-50 text-emerald-700',
+  warn: 'border-amber-200 bg-amber-50 text-amber-700',
+  urgent: 'border-orange-200 bg-orange-50 text-orange-700',
+  critical: 'border-rose-200 bg-rose-50 text-rose-700',
+  expired: 'border-rose-200 bg-rose-50 text-rose-700',
+};
+const CERT_TIER_DOT: Record<CertTier, string> = {
+  ok: 'bg-emerald-500',
+  warn: 'bg-amber-500',
+  urgent: 'bg-orange-500',
+  critical: 'bg-rose-500',
+  expired: 'bg-rose-500',
+};
+
 /* ======================= HTTP / HTTPS ======================= */
 export function HttpPanel({ ifaces }: { ifaces: Iface[] }) {
   const [protocol, setProtocol] = useState<'http' | 'https'>('https');
@@ -448,6 +495,15 @@ export function HttpPanel({ ifaces }: { ifaces: Iface[] }) {
   const [sourceIp, setSourceIp] = useState('');
   const [ignoreCert, setIgnoreCert] = useState(false);
   const { lines, setLines, stats, running, start, stop } = useProbe();
+  /* 证书到期提醒：取最新一行的证书剩余天数（从结果行文本解析，见上） */
+  const cert = useMemo(() => {
+    for (let k = lines.length - 1; k >= 0; k--) {
+      const p = parseCertDays(lines[k].line);
+      if (p) return p;
+    }
+    return null;
+  }, [lines]);
+  const certTierNow = cert ? certTier(cert.days) : null;
   const side = useSideWidth('http', 350);
   const switchProto = (p: 'http' | 'https') => { setProtocol(p); if (p === 'https' && port === 80) setPort(443); if (p === 'http' && port === 443) setPort(80); };
   const go = () => start({ mode: protocol, host: host.trim(), port, path: path || '/', interval, timeout: Math.max(timeout, 300), count: forever ? 1 : count, forever, sourceIp, tlsInsecure: ignoreCert });
@@ -477,6 +533,16 @@ export function HttpPanel({ ifaces }: { ifaces: Iface[] }) {
       <PaneGrip onDown={side.onDown} onReset={side.reset} />
       <main className="flex min-w-0 flex-1 flex-col gap-3">
         <div className={`${cardCls} p-3`}><div className="mb-2 section-caption"><Activity size={13} /> HTTP 探测统计</div><StatGrid stats={stats} labels={{ sent: '探测请求', avg: '平均总耗时' }} /></div>
+        {protocol === 'https' && cert && certTierNow && (
+          <div className={`flex items-center gap-2 rounded-xl border px-3 py-2 text-[12px] leading-relaxed ${CERT_TIER_CLS[certTierNow]}`}
+            title="证书到期提醒阈值：30 天 / 7 天 / 1 天；分级与延迟分级同色（正常 emerald / 提醒 amber / 紧急 orange / 严重 rose）">
+            <ShieldCheck size={14} className="shrink-0" />
+            <span className="font-semibold">证书到期提醒</span>
+            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${CERT_TIER_DOT[certTierNow]}`} />
+            <span className="min-w-0 truncate">{cert.issuer ? `${cert.issuer} · ` : ''}{certReminder(cert)}</span>
+            <span className="ml-auto shrink-0 font-mono text-[11px] opacity-75">{cert.days < 0 ? `已过期 ${-cert.days} 天` : `剩余 ${cert.days} 天`}</span>
+          </div>
+        )}
         <Console lines={lines} clear={() => { setLines([]); }} />
       </main>
     </div>
@@ -503,6 +569,29 @@ function mtrTable(list: Hop[], meta: { host: string; target: string; cycle: numb
     + `\n\n# ATKKPING ${meta.host} → ${meta.target} 轮次 ${meta.cycle} 导出 ${new Date().toLocaleString('zh-CN')}`;
 }
 
+/* 逐跳趋势迷你图（P1-b）：最近若干轮的 last 延迟折线，超时断点。 */
+function HopSpark({ entries }: { entries: { last: number | null }[] }) {
+  if (!entries || entries.length < 2) return <span className="text-slate-300">—</span>;
+  const w = 64, h = 20;
+  const vals = entries.map((e) => e.last).filter((v): v is number => typeof v === 'number');
+  const max = Math.max(10, ...vals);
+  const step = entries.length > 1 ? w / (entries.length - 1) : w;
+  const yOf = (v: number) => h - 2 - (Math.min(v, max) / max) * (h - 4);
+  let path = '';
+  let pen = false;
+  entries.forEach((e, i) => {
+    if (e.last === null) { pen = false; return; }
+    path += `${pen ? ' L' : ' M'}${(i * step).toFixed(1)} ${yOf(e.last).toFixed(1)}`;
+    pen = true;
+  });
+  return (
+    <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} className="inline-block align-middle" role="img"
+      aria-label={`最近 ${entries.length} 轮延迟趋势`}>
+      {path && <path d={path.trim()} fill="none" stroke="var(--atkk-chart-line, #2563eb)" strokeWidth={1.2} strokeLinejoin="round" strokeLinecap="round" />}
+    </svg>
+  );
+}
+
 export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } = {}) {
   const [host, setHost] = useState('223.5.5.5');
   const [maxHops, setMaxHops] = useState(30);
@@ -518,10 +607,17 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
   const [alertRtt, setAlertRtt] = useState(300);
   const [running, setRunning] = useState(false);
   const [cycle, setCycle] = useState(0);
+  const cycleRef = useRef(0);
   const [target, setTarget] = useState('');
   const [hops, setHops] = useState<Record<number, Hop>>({});
   const [errorMsg, setErrorMsg] = useState('');
   const [routeNote, setRouteNote] = useState('');
+  /* P1-a/c：诊断用的网关地址；P1-c：表格 / 拓扑视图切换（默认表格）；
+     P1-b：逐跳多轮趋势（每跳最近 30 轮的 last / loss 快照）。 */
+  const [gatewayIp, setGatewayIp] = useState('');
+  const [view, setView] = useState<'table' | 'graph'>('table');
+  const [trend, setTrend] = useState<Record<number, { cycle: number; last: number | null; loss: number; sent: number }[]>>({});
+  useEffect(() => { atkk.getGateway().then((g) => { if (g) setGatewayIp(g); }).catch(() => {}); }, []);
   const side = useSideWidth('mtr', 336);
   const { sort, toggle } = useSort('mtr', { key: 'hop', dir: 1 });
   useEffect(() => {
@@ -530,7 +626,7 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
       else if (ev.type === 'mtrError') setErrorMsg(String(ev.message || '路由追踪失败'));
       else if (ev.type === 'mtrNotice') setRouteNote(String(ev.message || ''));
       else if (ev.type === 'mtrTarget') setTarget(String(ev.ip || ''));
-      else if (ev.type === 'mtrCycle') setCycle(ev.cycle);
+      else if (ev.type === 'mtrCycle') { cycleRef.current = ev.cycle; setCycle(ev.cycle); }
       else if (ev.type === 'routeChanged') {
         setRouteNote(`第 ${ev.cycle} 轮检测到路由变化：${Array.isArray(ev.previous) ? ev.previous.length : 0} 跳 → ${Array.isArray(ev.current) ? ev.current.length : 0} 跳`);
       }
@@ -556,6 +652,14 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
             reached: !!ev.reached,
             changed: !!ev.changed,
           };
+          /* P1-b：逐跳趋势快照——同一跳的 (last, loss, sent) 三元组变了才记一轮，
+             避免同一轮的重复事件刷出多个点；每跳最多留 30 轮。 */
+          setTrend((tprev) => {
+            const arr = tprev[ev.hop] || [];
+            const lastEntry = arr[arr.length - 1];
+            if (lastEntry && lastEntry.last === n.last && lastEntry.loss === n.loss && lastEntry.sent === n.sent) return tprev;
+            return { ...tprev, [ev.hop]: [...arr.slice(-29), { cycle: cycleRef.current, last: n.last, loss: n.loss, sent: n.sent }] };
+          });
           return { ...prev, [ev.hop]: n };
         });
       }
@@ -563,13 +667,15 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
     return () => { off(); };
   }, []);
   const go = async () => {
-    setHops({}); setCycle(0); setErrorMsg(''); setTarget(''); setRouteNote('');
+    setHops({}); setCycle(0); cycleRef.current = 0; setTrend({}); setErrorMsg(''); setTarget(''); setRouteNote('');
     const alert = alertOn ? { enabled: true, lossPct: alertLoss, rttMs: alertRtt } : { enabled: false };
     const r = await atkk.start({ mode: 'mtr', host: host.trim(), maxHops, timeout, interval, probesPerHop: probes, resolveNames: names, alert, count: cyclesLimit, proto, port });
     if (r && !r.ok) addToast({ title: '无法开始', description: r.error, color: 'danger', timeout: 4000 });
   };
   const stop = async () => { await atkk.stop(); };
-  const list = Object.values(hops).sort((a, b) => a.hop - b.hop);
+  /* Object.values 在 Record<number, Hop> 上推断为 unknown[]（TS 库签名原因，
+     基线已有同类报错），这里显式断言为 Hop[]：仅类型层面，无运行时变化。 */
+  const list: Hop[] = (Object.values(hops) as Hop[]).sort((a, b) => a.hop - b.hop);
   const rows = sortList(list, sort, (h, k) => (h as any)[k]);
   const reached = list.find((h) => h.reached);
   const maxRtt = Math.max(50, ...list.map((h) => h.last || 0));
@@ -587,9 +693,15 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
   const doExportHtml = () => {
     const esc = (s: any) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     const safeTarget = esc(target || host);
+    /* P1-a/c：导出里附上同一份诊断提示（纯文本）与拓扑图（内联 SVG）。 */
+    const diag = diagnoseRoute(list, gatewayIp);
+    const diagHtml = diag
+      ? `<h2>诊断提示（仅供参考，非确诊）</h2><p>${esc(diag.title)}</p><ul>${diag.evidence.map((e) => `<li>${esc(e)}</li>`).join('')}<li>${esc(diag.advice)}</li></ul>`
+      : '';
+    const topoHtml = list.length ? `<h2>路由拓扑</h2>${topologySvg(list)}` : '';
     const html = `<!doctype html><meta charset="utf-8"><title>MTR ${safeTarget}</title>`
-      + `<style>body{font:13px/1.6 -apple-system,Segoe UI,sans-serif;padding:20px;color:#0f172a}h1{font-size:16px}table{border-collapse:collapse;width:100%;font-family:ui-monospace,Consolas,monospace;font-size:12px}th,td{border:1px solid #dbeafe;padding:4px 8px;text-align:right}th{background:#eff6ff}td:nth-child(2),td:nth-child(3){text-align:left}.x{color:#e11d48}</style>`
-      + `<h1>ATKKPING 路由追踪 · ${esc(host)} → ${safeTarget}</h1><p>轮次 ${cycle} · ${new Date().toLocaleString('zh-CN')}</p><table><thead><tr>`
+      + `<style>body{font:13px/1.6 -apple-system,Segoe UI,sans-serif;padding:20px;color:#0f172a}h1{font-size:16px}h2{font-size:13px;margin:18px 0 6px;color:#334155}table{border-collapse:collapse;width:100%;font-family:ui-monospace,Consolas,monospace;font-size:12px}th,td{border:1px solid #dbeafe;padding:4px 8px;text-align:right}th{background:#eff6ff}td:nth-child(2),td:nth-child(3){text-align:left}.x{color:#e11d48}</style>`
+      + `<h1>ATKKPING 路由追踪 · ${esc(host)} → ${safeTarget}</h1><p>轮次 ${cycle} · ${new Date().toLocaleString('zh-CN')}</p>${diagHtml}${topoHtml}<h2>逐跳明细</h2><table><thead><tr>`
       + ['跳', '节点', '地址', '丢包%', '发送', '接收', '丢失', '最新', '平均', '最好', '最差', '偏差'].map((h) => `<th>${h}</th>`).join('')
       + '</tr></thead><tbody>'
       + list.map((h) => `<tr><td>${h.hop}</td><td>${esc(h.name || '???')}</td><td>${esc(h.address || '???')}</td>`
@@ -634,7 +746,16 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
           <div><Label>超时</Label><Num value={timeout} onChange={setTimeout_} min={200} max={10000} w="w-full" suffix="ms" /></div>
           <div><Label>每跳采样</Label><Num value={probes} onChange={setProbes} min={1} max={5} w="w-full" suffix="次" /></div>
           <div><Label>轮询间隔</Label><Num value={interval} onChange={setInterval_} min={200} max={60000} w="w-full" suffix="ms" /></div>
-          <div className="col-span-2"><Label>轮次（0 = 一直跑）</Label><Num value={cyclesLimit} onChange={setCyclesLimit} min={0} max={999} w="w-full" suffix="轮" /></div>
+          <div className="col-span-2">
+            <Label>轮次（0 = 一直跑 · 连续模式）</Label>
+            <div className="flex items-center gap-2">
+              <Num value={cyclesLimit} onChange={setCyclesLimit} min={0} max={999} w="w-full" suffix="轮" />
+              <button type="button" disabled={running} onClick={() => setCyclesLimit(0)}
+                className="shrink-0 rounded-md border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] text-blue-600 hover:bg-blue-100 disabled:opacity-50">
+                设为连续
+              </button>
+            </div>
+          </div>
         </div>
         <label className="flex items-center gap-2 text-[12px] text-slate-600">
           <input type="checkbox" checked={names} onChange={(e) => setNames(e.target.checked)} /> 反向解析主机名（PTR）
@@ -671,6 +792,11 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
             <div className="section-caption"><Network size={13} /> 路由链路 <span className="font-normal text-slate-400">{list.length} 跳</span></div>
             <div className="flex items-center gap-1.5">
               <span className="mr-1 font-mono text-[11px] text-slate-500">{target ? `目标 ${target}` : '—'} · 第 {cycle} 轮</span>
+              {/* P1-c：表格 / 拓扑视图切换，默认表格 */}
+              <span className="flex items-center overflow-hidden rounded-md border border-slate-200">
+                <button onClick={() => setView('table')} className={`px-2 py-1 text-[11px] ${view === 'table' ? 'bg-blue-600 font-semibold text-white' : 'bg-white text-slate-500 hover:text-blue-600'}`}>表格</button>
+                <button onClick={() => setView('graph')} className={`px-2 py-1 text-[11px] ${view === 'graph' ? 'bg-blue-600 font-semibold text-white' : 'bg-white text-slate-500 hover:text-blue-600'}`}>拓扑图</button>
+              </span>
               <Button size="sm" variant="flat" isDisabled={!list.length} className="h-7 min-w-0 rounded-md border border-slate-200 bg-white px-2 text-[11px] text-slate-600" onPress={doCopy}><Copy size={11} /> 复制</Button>
               <Button size="sm" variant="flat" isDisabled={!list.length} className="h-7 min-w-0 rounded-md border border-slate-200 bg-white px-2 text-[11px] text-slate-600" onPress={doExportTxt}><FileText size={11} /> TXT</Button>
               <Button size="sm" variant="flat" isDisabled={!list.length} className="h-7 min-w-0 rounded-md border border-slate-200 bg-white px-2 text-[11px] text-slate-600" onPress={doExportHtml}><Download size={11} /> HTML</Button>
@@ -684,20 +810,25 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
               <button className="ml-auto text-amber-600/70 hover:text-amber-800" onClick={() => setRouteNote('')}>知道了</button>
             </div>
           )}
-          <div className="tbl-scroll min-h-0 flex-1">
-            {list.length === 0 ? (
-              <div className="flex h-[260px] flex-col items-center justify-center gap-2 text-slate-400">
-                <Route size={22} className="opacity-50" />
-                <span className="text-[12.5px]">{running ? '正在逐跳探测，第 1 跳结果稍后出现…' : errorMsg ? '请检查目标地址或网络环境后重试' : '点击「开始」进行逐跳路由追踪'}</span>
-              </div>
-            ) : (
-              <table className="tbl-sticky w-full border-separate border-spacing-y-1 text-left text-[12px]" style={{ minWidth: 820 }}>
+          {/* P1-a：智能诊断提示（带证据的 hedged 提示，非确诊） */}
+          <DiagnosisHint hops={list} gatewayIp={gatewayIp} />
+          {list.length === 0 ? (
+            <div className="flex h-[260px] flex-col items-center justify-center gap-2 text-slate-400">
+              <Route size={22} className="opacity-50" />
+              <span className="text-[12.5px]">{running ? '正在逐跳探测，第 1 跳结果稍后出现…' : errorMsg ? '请检查目标地址或网络环境后重试' : '点击「开始」进行逐跳路由追踪'}</span>
+            </div>
+          ) : view === 'graph' ? (
+            <TopologyGraph hops={list} onLookupIp={onLookupIp} />
+          ) : (
+            <div className="tbl-scroll min-h-0 flex-1">
+              <table className="tbl-sticky w-full border-separate border-spacing-y-1 text-left text-[12px]" style={{ minWidth: 900 }}>
                 <thead className="text-[10.5px] uppercase tracking-wide text-slate-400">
                   <tr>
                     <SortTh k="hop" sort={sort} onToggle={toggle} className="w-11 pl-2">跳</SortTh>
                     <SortTh k="name" sort={sort} onToggle={toggle} className="w-[150px]">节点</SortTh>
                     <SortTh k="address" sort={sort} onToggle={toggle} className="w-[124px]">地址</SortTh>
                     <th className="w-[92px]">延迟</th>
+                    <th className="w-[72px]" title="最近多轮的最后延迟趋势">趋势</th>
                     <SortTh k="last" sort={sort} onToggle={toggle} className="w-[46px] text-right">最后</SortTh>
                     <SortTh k="avg" sort={sort} onToggle={toggle} className="w-[46px] text-right">平均</SortTh>
                     <SortTh k="best" sort={sort} onToggle={toggle} className="w-[46px] text-right">最好</SortTh>
@@ -722,6 +853,7 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
                             : '* * *'}
                         </td>
                         <td><div className="h-2 w-full max-w-[88px] overflow-hidden rounded-full bg-slate-200/70"><div className={`h-full rounded-full ${h.reached ? 'bg-emerald-500' : 'bg-blue-500'}`} style={{ width: `${w}%` }} /></div></td>
+                        <td title={trend[h.hop] ? `最近 ${trend[h.hop].length} 轮延迟趋势` : ''}><HopSpark entries={trend[h.hop]} /></td>
                         <td className="text-right font-mono text-slate-700">{h.last !== null ? `${h.last}` : '--'}</td>
                         <td className="text-right font-mono text-slate-600">{h.avg !== null ? h.avg.toFixed(1) : '--'}</td>
                         <td className="text-right font-mono text-emerald-600">{h.best !== null ? h.best : '--'}</td>
@@ -736,8 +868,8 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
                   })}
                 </tbody>
               </table>
+            </div>
             )}
-          </div>
         </div>
       </main>
     </div>
