@@ -7,7 +7,7 @@ import {
 import {
   Activity, AlertTriangle, ArrowDownToLine, ArrowUpRight, Bookmark, ChevronDown, Copy, Database, Download, FileSpreadsheet,
   FileBarChart, FileText, FolderOpen, Gauge, Globe2, Info, Maximize2, Minimize2, Minus, Monitor, Moon, Play, Radar, RadioTower, RefreshCw, RotateCcw, Save, Upload,
-  Send, ShieldAlert, SlidersHorizontal, Sparkles, Square, Sun, Terminal, Timer, Trash2, WifiOff, X,
+  Send, ShieldAlert, SlidersHorizontal, Sparkles, Square, Star, Sun, Terminal, Timer, Trash2, WifiOff, X,
 } from 'lucide-react';
 import { atkk } from './bridge';
 import { TcpPanel, HttpPanel, MtrPanel, BatchPanel, SubnetPanel, SourceSelect } from './Probes';
@@ -15,7 +15,7 @@ import { MultiPanel } from './MultiPanel';
 import { IpLookupModal } from './IpLookup';
 import { Timeline } from './Timeline';
 import { PaneGrip, useSideWidth } from './pane';
-import { applyTheme, loadThemeMode, resolveTheme, THEME_KEY, type ThemeMode } from './theme';
+import { applyMotion, applyTheme, latencyTier, loadMotionMode, loadThemeMode, resolveTheme, THEME_KEY, THEME_META, TIER_TEXT_CLASS, type MotionMode, type ResolvedTheme, type ThemeMode } from './theme';
 import appIcon from '../assets/icon.png';
 
 type UiState = { paramsOpen: boolean; stopOpen: boolean; alertOpen?: boolean; mode?: string };
@@ -78,6 +78,19 @@ function loadPresets(): Preset[] {
     const j = JSON.parse(localStorage.getItem(PRESET_KEY) || '[]');
     return Array.isArray(j) ? j.filter((p) => p && typeof p.name === 'string') : [];
   } catch { return []; }
+}
+
+/* v2 · 常用目标收藏 + 最近目标（P0）：只存主机名/IP，不存探测参数 */
+const FAV_KEY = 'atkk_fav_hosts_v1';
+const RECENT_KEY = 'atkk_recent_hosts_v1';
+function loadHostList(key: string): string[] {
+  try {
+    const j = JSON.parse(localStorage.getItem(key) || '[]');
+    return Array.isArray(j) ? j.filter((x) => typeof x === 'string' && x.trim()) : [];
+  } catch { return []; }
+}
+function saveHostList(key: string, list: string[]) {
+  try { localStorage.setItem(key, JSON.stringify(list.slice(0, 8))); } catch {}
 }
 
 /* 日志行 memo 化：最快 Ping 时每帧都会追加一行，原来整表整页 diff。
@@ -339,7 +352,12 @@ export default function App() {
   const [ipLookup, setIpLookup] = useState<{ open: boolean; ip: string }>({ open: false, ip: '' });
   /* v1.4.5：主题、结果区跟随、虚拟滚动、参数预设 */
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => loadThemeMode());
-  const [resolvedTheme, setResolvedTheme] = useState<'light' | 'dark'>(() => resolveTheme(loadThemeMode()));
+  const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() => resolveTheme(loadThemeMode()));
+  const [motionMode, setMotionMode] = useState<MotionMode>(() => loadMotionMode());
+  const [alertFlash, setAlertFlash] = useState(0);
+  const [favHosts, setFavHosts] = useState<string[]>(() => loadHostList(FAV_KEY));
+  const [recentHosts, setRecentHosts] = useState<string[]>(() => loadHostList(RECENT_KEY));
+  const [sideCollapsed, setSideCollapsed] = useState(false);
   const [follow, setFollow] = useState(true);
   const [vScroll, setVScroll] = useState(0);
   const [vHeight, setVHeight] = useState(420);
@@ -347,6 +365,15 @@ export default function App() {
   const [presetName, setPresetName] = useState('');
   const [presetSel, setPresetSel] = useState('');
   const side = useSideWidth('icmp', 386);
+  const toggleFav = useCallback((host: string) => {
+    const h = host.trim();
+    if (!h) return;
+    setFavHosts((prev) => {
+      const next = prev.includes(h) ? prev.filter((x) => x !== h) : [h, ...prev].slice(0, 8);
+      saveHostList(FAV_KEY, next);
+      return next;
+    });
+  }, []);
   const [ifaces, setIfaces] = useState<{ name: string; description: string; ip: string }[]>([]);
   const [gateway, setGateway] = useState('192.168.1.1');
   const lineId = useRef(0);
@@ -373,14 +400,20 @@ export default function App() {
   }, [themeMode]);
 
   const cycleTheme = useCallback(() => {
-    const order: ThemeMode[] = ['auto', 'light', 'dark'];
+    const order: ThemeMode[] = ['amber', 'celadon', 'light', 'dark', 'auto'];
     const next = order[(order.indexOf(themeMode) + 1) % order.length];
     setThemeMode(next);
     addToast({
-      title: `主题：${next === 'auto' ? `跟随系统（当前${resolveTheme('auto') === 'dark' ? '深色' : '浅色'}）` : next === 'light' ? '浅色' : '深色'}`,
+      title: `主题：${next === 'auto' ? `跟随系统（当前${THEME_META[resolveTheme('auto')].label}）` : THEME_META[resolveTheme(next)].label}`,
       timeout: 1400,
     });
   }, [themeMode]);
+
+  /* 动效：写到 html[data-motion] 并记忆；最快 Ping 运行时自动降级为 off */
+  useEffect(() => {
+    try { localStorage.setItem('atkk_motion', motionMode); } catch {}
+    applyMotion(motionMode, status === 'running' && config.ignoreInterval);
+  }, [motionMode, status, config.ignoreInterval]);
 
   /* 参数预设：localStorage 持久化，只存探测参数 */
   const savePresets = useCallback((next: Preset[]) => {
@@ -454,6 +487,12 @@ export default function App() {
       } else if (ev.type === 'updateError') {
         setUpd({ phase: 'err', pct: 0, ver: '', msg: String(ev.error || '更新失败') });
         updBusy.current = false;
+      } else if (ev.type === 'alert') {
+        /* v2 · 告警升级钩子：宿主 MaybeAlert 已发 webhook/提示音，前端再做
+           状态条闪烁 + toast。钉钉/企业微信/Telegram 与告警自动导出需宿主
+           侧 Program.cs 改动，见 PR 描述的 follow-up，不在这里假装实现。 */
+        setAlertFlash(Date.now());
+        addToast({ title: String(ev.title || '阈值告警'), description: String(ev.message || ''), color: 'danger', timeout: 6000 });
       } else if (ev.type === 'env') {
         setIsAdmin(!!ev.isAdmin);
       } else if (ev.type === 'permission') {
@@ -501,6 +540,14 @@ export default function App() {
   }, [config]);
 
   const handleStart = useCallback(async () => {
+    const h = config.host.trim();
+    if (h) {
+      setRecentHosts((prev) => {
+        const next = [h, ...prev.filter((x) => x !== h)].slice(0, 8);
+        saveHostList(RECENT_KEY, next);
+        return next;
+      });
+    }
     if (hostError) {
       addToast({ title: '目标主机无效', description: hostError, color: 'danger', timeout: 4000 });
       return;
@@ -966,6 +1013,9 @@ export default function App() {
               <button key={k} title={k === 'multi' ? '多目标并行 Ping（最多 64 个）' : k === 'mtr' ? 'Tracert 路由追踪' : k === 'subnet' ? '网段 Ping（254 台主机方格图）' : k === 'batch' ? '批量 Ping / 主机清单' : k === 'tcp' ? 'TCP 端口连通探测' : k === 'http' ? 'HTTP / HTTPS 探测' : 'ICMP 丢包测试'}
                 onClick={() => { if (mode !== k) { atkk.stop(); setStatus('idle'); setCtx(null); setMode(k); patchNested('ui', { mode: k } as any); } }}
                 className={`rounded-lg px-2.5 py-[5px] text-[11.5px] font-semibold transition ${mode === k ? 'bg-gradient-to-r from-blue-500 to-indigo-500 text-white shadow-sm' : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700'}`}>
+                {k === 'icmp' && (
+                  <span className={`mr-1 inline-block h-1.5 w-1.5 rounded-full ${status === 'running' ? (stats.loss > 0 ? 'bg-rose-500' : 'bg-emerald-500') : 'bg-slate-300'}`} />
+                )}
                 {label}
               </button>
             ))}
@@ -993,7 +1043,9 @@ export default function App() {
                     ['update', <RefreshCw size={15} className="text-emerald-600" />, '检查更新', doCheckUpdate],
                     ['default', <RotateCcw size={15} className="text-indigo-500" />, '默认设置(D)', handleReset],
                     ['theme', resolvedTheme === 'dark' ? <Moon size={15} className="text-indigo-400" /> : <Sun size={15} className="text-amber-500" />,
-                      `主题：${themeMode === 'auto' ? '跟随系统' : themeMode === 'light' ? '浅色' : '深色'}`, cycleTheme],
+                      `主题：${themeMode === 'auto' ? '跟随系统' : THEME_META[resolveTheme(themeMode)].label}`, cycleTheme],
+                    ['motion', <Gauge size={15} className="text-violet-500" />,
+                      `动效：${motionMode === 'light' ? '轻量' : '关闭'}`, () => setMotionMode((m) => (m === 'light' ? 'off' : 'light'))],
                     ['notice', <Info size={15} className="text-amber-500" />, '注意消息(M)', () => setModal('notice')],
                     ['about', <Sparkles size={15} className="text-sky-500" />, '关于(A)...', () => setModal('about')],
                   ] as const).map(([key, icon, label, run]) => (
@@ -1015,10 +1067,35 @@ export default function App() {
         </div>
       </div>
 
+      {/* ============ v2 状态条：凭证式深色条，目标 / 状态 / 平均 / 丢包 / 经过 ============ */}
+      <div className="flex shrink-0 items-center gap-3 px-3 py-1.5 text-[11.5px]"
+        style={{
+          background: 'linear-gradient(90deg, var(--atkk-dark2, #1e293b), var(--atkk-dark, #0f172a))',
+          color: 'var(--atkk-on-dark, #e2e8f0)',
+          borderBottom: alertFlash && Date.now() - alertFlash < 10000 ? '2px solid var(--atkk-bad, #e11d48)' : undefined,
+        }}>
+        <span className={`h-2 w-2 shrink-0 rounded-full ${status === 'running' ? 'live-dot bg-emerald-400' : status === 'stopped' ? 'bg-amber-400' : 'bg-slate-400'}`} />
+        <span className="font-serif text-[13px] font-bold tracking-wide" style={{ fontFamily: '"Noto Serif SC", "Songti SC", "SimSun", serif' }}>
+          {THEME_META[resolvedTheme].slogan}
+        </span>
+        <span className="hidden min-[720px]:inline font-mono opacity-80">目标 {config.host || '—'}</span>
+        <span className="font-mono opacity-80">{status === 'running' ? '探测中' : status === 'stopped' ? '已停止' : '就绪'}</span>
+        <span className="font-mono">平均 {ms2(stats.avg)}ms</span>
+        <span className={`font-mono font-semibold ${stats.loss > 0 ? 'text-rose-300' : ''}`}>丢包 {stats.loss.toFixed(2)}%</span>
+        <span className="ml-auto flex items-center gap-2">
+          <span className="hidden min-[720px]:inline font-mono opacity-70">经过 {stats.elapsed}</span>
+          <button type="button" onClick={() => setSideCollapsed((v) => !v)}
+            className="rounded-md px-2 py-0.5 text-[11px] font-semibold opacity-80 hover:opacity-100"
+            style={{ border: '1px solid var(--atkk-on-dark-muted, #94a3b8)' }}>
+            {sideCollapsed ? '展开参数 ▶' : '◀ 收起参数'}
+          </button>
+        </span>
+      </div>
+
       {/* ============ Workspace (横版：左配置 / 右统计+输出) ============ */}
       {mode === 'icmp' ? (
       <div className="workspace">
-        <aside className="workspace-side" style={{ width: side.width }}>
+        <aside className="workspace-side" style={{ width: sideCollapsed ? 0 : side.width, display: sideCollapsed ? 'none' : undefined }}>
           {/* --- Target + Start --- */}
           <motion.div variants={fadeUp} initial="hidden" animate="show" custom={0} className="glass-card hero-card rounded-2xl px-3 py-2.5">
             <div className="flex items-start gap-2">
@@ -1053,6 +1130,22 @@ export default function App() {
                 </button>
               </motion.div>
             </div>
+            {(favHosts.length > 0 || recentHosts.length > 0) && (
+              <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                <button type="button" onClick={() => toggleFav(config.host)} title={favHosts.includes(config.host.trim()) ? '取消收藏当前目标' : '收藏当前目标'}
+                  className="flex h-5 w-5 items-center justify-center rounded-md border border-slate-200 bg-white text-slate-400 hover:text-amber-500">
+                  <Star size={12} className={favHosts.includes(config.host.trim()) ? 'fill-amber-400 text-amber-400' : ''} />
+                </button>
+                {favHosts.map((h) => (
+                  <button key={`f-${h}`} onClick={() => patch({ host: h })} title={`收藏：${h}`}
+                    className="rounded-md border border-amber-200 bg-amber-50 px-1.5 py-[1px] font-mono text-[11px] text-amber-700 hover:border-amber-400">★ {h}</button>
+                ))}
+                {recentHosts.filter((h) => !favHosts.includes(h)).slice(0, 5).map((h) => (
+                  <button key={`r-${h}`} onClick={() => patch({ host: h })} title={`最近：${h}`}
+                    className="rounded-md border border-slate-200 bg-slate-50 px-1.5 py-[1px] font-mono text-[11px] text-slate-500 hover:border-blue-300 hover:text-blue-600">{h}</button>
+                ))}
+              </div>
+            )}
             <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
               <span className="whitespace-nowrap text-[10.5px] text-slate-400">快速填入</span>
               {([['网关', gateway], ['百度', 'www.baidu.com']] as const).map(([label, p]) => (
@@ -1191,7 +1284,7 @@ export default function App() {
             </div>
           </Section>
         </aside>
-        <PaneGrip onDown={side.onDown} onReset={side.reset} />
+        {!sideCollapsed && <PaneGrip onDown={side.onDown} onReset={side.reset} />}
 
         <main className="workspace-main">
           {/* --- Statistics --- */}
@@ -1212,15 +1305,15 @@ export default function App() {
               <StatTile label="发送包" value={stats.sent} accent="text-blue-600" icon={<Send size={13} />} pulseKey={stats.sent} />
               <StatTile label="超时" value={stats.timeouts} accent={stats.timeouts ? 'text-rose-600' : 'text-slate-800'} icon={<WifiOff size={13} />} pulseKey={stats.timeouts} />
               <StatTile label="包丢失" value={stats.loss.toFixed(2)} unit="%" accent={stats.loss ? 'text-rose-600' : 'text-emerald-600'} icon={<AlertTriangle size={13} />} pulseKey={stats.loss} />
-              <StatTile label="最小值" value={ms0(stats.min)} unit={stats.min !== null ? 'ms' : ''} accent="text-emerald-600" icon={<ArrowUpRight size={13} />} pulseKey={stats.min} />
-              <StatTile label="最大值" value={ms0(stats.max)} unit={stats.max !== null ? 'ms' : ''} accent="text-amber-600" icon={<Activity size={13} />} pulseKey={stats.max} />
-              <StatTile label="平均值" value={ms2(stats.avg)} unit={stats.avg !== null ? 'ms' : ''} accent="text-indigo-600" icon={<Gauge size={13} />} pulseKey={stats.avg} />
+              <StatTile label="最小值" value={ms0(stats.min)} unit={stats.min !== null ? 'ms' : ''} accent={TIER_TEXT_CLASS[latencyTier(stats.min)]} icon={<ArrowUpRight size={13} />} pulseKey={stats.min} />
+              <StatTile label="最大值" value={ms0(stats.max)} unit={stats.max !== null ? 'ms' : ''} accent={TIER_TEXT_CLASS[latencyTier(stats.max)]} icon={<Activity size={13} />} pulseKey={stats.max} />
+              <StatTile label="平均值" value={ms2(stats.avg)} unit={stats.avg !== null ? 'ms' : ''} accent={TIER_TEXT_CLASS[latencyTier(stats.avg)]} icon={<Gauge size={13} />} pulseKey={stats.avg} />
             </div>
 
             <div className="grid grid-cols-3 gap-1.5">
               <StatTile label="抖动" value={ms2(stats.jitter)} unit={stats.jitter !== null ? 'ms' : ''} accent="text-sky-600" hint="相邻两次 RTT 差值绝对值的平均（网络稳定性）" pulseKey={stats.jitter} />
               <StatTile label="标准差" value={ms2(stats.stddev)} unit={stats.stddev !== null ? 'ms' : ''} accent="text-violet-600" hint="RTT 的离散程度，越小越稳定" pulseKey={stats.stddev} />
-              <StatTile label="P95 延迟" value={ms2(stats.p95)} unit={stats.p95 !== null ? 'ms' : ''} accent="text-cyan-600" hint="95% 的探测包 RTT 低于该值（尾延迟）" pulseKey={stats.p95} />
+              <StatTile label="P95 延迟" value={ms2(stats.p95)} unit={stats.p95 !== null ? 'ms' : ''} accent={TIER_TEXT_CLASS[latencyTier(stats.p95)]} hint="95% 的探测包 RTT 低于该值（尾延迟）" pulseKey={stats.p95} />
             </div>
 
             <Sparkline data={history} running={status === 'running'} />
