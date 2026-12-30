@@ -3,25 +3,34 @@ import { Button, addToast } from '@heroui/react';
 import { Camera, GitCompareArrows, Trash2 } from 'lucide-react';
 
 /* ==========================================================================
-   会话快照对比（P1-d）
+   会话快照对比（P1-d，Phase 3 扩展到 MTR / 多目标 / HTTP / 批量）
    - 快照 = 一次探测结束时的关键指标（min / avg / P95 / 丢包率 / 目标 / 时间），
      存 localStorage（key 见下），最多 10 条，超了丢最旧的。
    - 勾选任意两条快照，并排对比，差值列 = B − A（延迟越低越好，丢包越低越好，
      用颜色标方向：改善绿 / 变差红）。
    - 与宿主无关：纯前端，不动 C# host；快照来自调用方传入的当前统计。
+   - Phase 3：非 ICMP 标签页没有可比的 P95（MTR 逐跳只有 last/avg/best/worst；
+     多目标 / HTTP / 批量的 Stats 也只有 min/max/avg），这类快照的 p95 记 null，
+     并在 note 里写明；各面板自己的指标放 extra（两条快照同名 extra 才并排对比，
+     数值型 extra 才算差值）。
    ========================================================================== */
 
+export type SnapshotExtra = { k: string; v: string; num?: number | null };
 export type SessionSnapshot = {
   id: string;
   savedAt: string; // ISO 时间戳
   target: string;
-  mode: string; // 'icmp' | 'mtr' | …
+  mode: string; // 'icmp' | 'mtr' | 'multi' | 'http' | 'batch' | …
   min: number | null;
   avg: number | null;
-  p95: number | null;
+  p95: number | null; // 非 ICMP 面板无 P95 时记 null，并在 note 里说明
   loss: number;
   sent: number;
   received: number;
+  /** 各面板自己的指标（如 MTR 跳数 / 多目标数）；同名 extra 才并排对比 */
+  extra?: SnapshotExtra[];
+  /** 补充说明，如“无 P95 的原因” */
+  note?: string;
 };
 
 export const SNAPSHOT_KEY = 'atkk_snapshots_v1';
@@ -54,6 +63,11 @@ export function deleteSnapshot(id: string): SessionSnapshot[] {
   const next = loadSnapshots().filter((s) => s.id !== id);
   persist(next);
   return next;
+}
+
+/** 整列表写回（配置同步导入时用；Phase 3 · P2）。 */
+export function saveSnapshots(list: SessionSnapshot[]) {
+  persist(list);
 }
 
 export function clearSnapshots(): SessionSnapshot[] {
@@ -119,6 +133,15 @@ export function SessionsPanel({ current }: {
     { k: 'P95 延迟', av: `${fmt(a.p95)}ms`, bv: `${fmt(b.p95)}ms`, d: delta(a.p95, b.p95) },
     { k: '丢包率', av: `${a.loss.toFixed(1)}%`, bv: `${b.loss.toFixed(1)}%`, d: delta(a.loss, b.loss) },
     { k: '发送 / 接收', av: `${a.sent} / ${a.received}`, bv: `${b.sent} / ${b.received}`, d: { text: '--', tone: 'text-slate-400' } },
+    /* Phase 3：两条快照都有的同名 extra 才并排对比；数值型才算差值 */
+    ...(() => {
+      const bm = new Map<string, SnapshotExtra>((b.extra || []).map((e): [string, SnapshotExtra] => [e.k, e]));
+      return (a.extra || []).filter((e) => bm.has(e.k)).map((e) => {
+        const be = bm.get(e.k)!;
+        const numeric = e.num !== null && e.num !== undefined && be.num !== null && be.num !== undefined;
+        return { k: e.k, av: e.v, bv: be.v, d: numeric ? delta(e.num ?? null, be.num ?? null) : { text: '--', tone: 'text-slate-400' } };
+      });
+    })(),
   ] : [];
 
   return (
@@ -159,7 +182,7 @@ export function SessionsPanel({ current }: {
                     <tr>
                       <th className="w-8 pl-1">对比</th><th>保存时间</th><th>目标</th>
                       <th className="text-right">最小</th><th className="text-right">平均</th><th className="text-right">P95</th>
-                      <th className="text-right">丢包</th><th className="text-right">发送</th><th className="w-8" />
+                      <th className="text-right">丢包</th><th className="text-right">发送</th><th>附加</th><th className="w-8" />
                     </tr>
                   </thead>
                   <tbody>
@@ -176,6 +199,9 @@ export function SessionsPanel({ current }: {
                         <td className="text-right font-mono text-slate-600">{fmt(s.p95)}ms</td>
                         <td className={`text-right font-mono ${s.loss > 0 ? 'text-rose-600' : 'text-emerald-600'}`}>{s.loss.toFixed(1)}%</td>
                         <td className="text-right font-mono text-slate-500">{s.sent}</td>
+                        <td className="max-w-[180px] truncate text-[11px] text-slate-400" title={s.note || (s.extra || []).map((e) => `${e.k} ${e.v}`).join(' · ')}>
+                          {s.note || (s.extra || []).map((e) => `${e.k} ${e.v}`).join(' · ') || '--'}
+                        </td>
                         <td className="rounded-r-lg pr-1 text-right">
                           <button onClick={() => { setSnaps(deleteSnapshot(s.id)); setSel((p) => p.filter((x) => x !== s.id)); }}
                             title="删除这条快照" className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600">
@@ -211,6 +237,9 @@ export function SessionsPanel({ current }: {
                   </table>
                   {a.target !== b.target && (
                     <div className="mt-1 text-[10.5px] text-amber-600">注意：两条快照的目标不同，对比仅供参考。</div>
+                  )}
+                  {(a.p95 === null || b.p95 === null) && (
+                    <div className="mt-1 text-[10.5px] text-slate-400">P95 为 -- 的快照来自无 P95 的面板（MTR / 多目标 / HTTP / 批量），该行不参与对比；{a.note || b.note || ''}</div>
                   )}
                 </div>
               )}
