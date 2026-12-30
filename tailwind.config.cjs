@@ -12,9 +12,28 @@ module.exports = {
     extend: {
       fontFamily: {
         sans: ['"Segoe UI"', '"Microsoft YaHei UI"', '"Microsoft YaHei"', 'system-ui', 'sans-serif'],
+        serif: ['"Noto Serif SC"', '"Songti SC"', '"SimSun"', 'serif'],
         mono: ['"Cascadia Code"', '"JetBrains Mono"', 'Consolas', 'monospace'],
       },
       colors: {
+        /* 主题色走 CSS 变量（src/theme.ts 写入 html[data-theme] 的 --atkk-*），
+           琥珀 / 青瓷两版只换变量值，类名不变。 */
+        atkk: {
+          bg: 'var(--atkk-bg, #f2f5fa)',
+          surface: 'var(--atkk-surface, #ffffff)',
+          surface2: 'var(--atkk-surface2, #f7f9fc)',
+          ink: 'var(--atkk-ink, #0f172a)',
+          muted: 'var(--atkk-muted, #64748b)',
+          line: 'var(--atkk-line, #e6ebf2)',
+          accent: 'var(--atkk-accent, #1677ff)',
+          accent2: 'var(--atkk-accent2, #0f5fd6)',
+          gold: 'var(--atkk-gold, #c98f2d)',
+          ok: 'var(--atkk-ok, #16a34a)',
+          warn: 'var(--atkk-warn, #d97706)',
+          bad: 'var(--atkk-bad, #e11d48)',
+          dark: 'var(--atkk-dark, #0f172a)',
+          dark2: 'var(--atkk-dark2, #334155)',
+        },
         brand: {
           50: '#eef5ff', 100: '#d9e8ff', 200: '#bcd7ff', 300: '#8ebeff', 400: '#599cff',
           500: '#337dff', 600: '#1677ff', 700: '#0f5fd6', 800: '#104da8', 900: '#123f82',
@@ -28,18 +47,15 @@ module.exports = {
         'btn-stop': '0 6px 16px -6px rgba(244,63,94,0.55)',
       },
       keyframes: {
-        'blob-drift': {
-          '0%,100%': { transform: 'translate3d(0,0,0) scale(1)' },
-          '33%': { transform: 'translate3d(5%,-4%,0) scale(1.1)' },
-          '66%': { transform: 'translate3d(-4%,4%,0) scale(0.96)' },
-        },
+        /* blob-drift 已删除：大面积模糊漂移在 WebView2 下耗 GPU，且与
+           v2「transform/opacity only」动效策略冲突。pulse-ring 只在
+           html[data-motion="light"] 下启用，见 src/index.css。 */
         'pulse-ring': {
           '0%': { transform: 'scale(0.9)', opacity: '0.55' },
           '100%': { transform: 'scale(2)', opacity: '0' },
         },
       },
       animation: {
-        'blob-drift': 'blob-drift 18s ease-in-out infinite',
         'pulse-ring': 'pulse-ring 1.8s cubic-bezier(0.22,1,0.36,1) infinite',
       },
     },

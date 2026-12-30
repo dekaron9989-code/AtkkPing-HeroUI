@@ -39,6 +39,8 @@ ATKKPING（原 `丢包测试.exe` / `AtkkPingβ6`）的界面重制版：保留�
 
 ## 更新日志
 
+**v2.0.0-dev（redesign/amber-celadon，未发布）** — 双主题 redesign：新增琥珀 AMBER（暖金、静态放射光线底、奶油纸卡、深棕凭证条、金色按钮、衬线标题「让延迟，落纸成金。」）与青瓷 CELADON（深绿侧栏、米白纸面、描金、衬线标题「落一纸探测，启一程安心。」），选项菜单可切换，localStorage 持久化，默认琥珀；主题改为 `src/theme.ts` 的 CSS 变量 token（亮/深色保留为回退）。动效改为分级系统：默认轻量（仅 transform/opacity，120–180ms），选项菜单可关闭（= v1.3.3 零动画模式），系统减弱动效或最快 Ping 运行时自动降级。**琥珀光条是静态的**：纯 `repeating-conic-gradient` 背景，不挂任何 animation/transition/keyframes。新增顶部凭证式状态条（目标/状态/平均/丢包/经过 + 主题标语）、左参数栏收起、页签状态点、RTT 图表悬停十字线 + tooltip + 50/150ms 分级阈值线 + P95 虚线、延迟分级着色（<50ms 正常 / 50–150ms 偏高 / >150ms 或超时 异常，统计/KPI/图表/日志一致）、常用目标收藏与最近目标、告警事件前端闪烁 + toast（宿主 webhook/提示音不变）。C# 宿主未改动。Celadon 金色取 CSS 变量块的 `#b9974f`（设计稿色板另写 `#C9A95C`，以变量块为准）。
+
 **v1.5.3** — 安全与稳定性修复：自动更新改为以 GitHub `releases/latest` 资产 `digest` 为唯一校验依据，下载流式计算 SHA-256 并在覆盖前复核，拒绝未校验的第三方镜像产物；版本检查优先官方 API，拿不到摘要时停用自动下载并提示手动下载；引导器改用 `%LOCALAPPDATA%` 运行时目录并拒绝重解析点；CLI 的 `http/https/mtr` 模式补齐 `-o` CSV 与返回码 0/2；前端数据量范围与宿主统一为 1–1472；MTR HTML 导出转义、多目标导出按当前排序；修正程序清单与界面内残留版本号；补齐 CI 构建配置与 TypeScript 配置。
 
 **v1.5.2** — 检查更新改为多源并发取版本（直连 + gh-proxy / proxy.v2gh / ghproxy.net / ghfast / 99z / 030101），下载前自动测速并按速度换源；修 TLS 与系统代理未生效导致的更新超时。
