@@ -10,23 +10,52 @@ const WINDOWS: { key: WindowKey; label: string; seconds: number | null }[] = [
   { key: 'all', label: '全部', seconds: null },
 ];
 
+/* Phase 3 · 1 小时窗口的降采样：App.tsx 的 history 现在是 3600 点环形缓冲
+   （1 秒间隔 ≈ 1 小时），Timeline 只渲染最近 BUFFER_CAP 点，并把可见区间
+   按时间分桶压缩到 maxPoints 点 —— 每桶取非超时点的平均 RTT，全桶超时才记
+   超时（竖线不丢），桶的时间戳取桶内最后一个点。于是 1h 窗口真实覆盖约 1 小时，
+   而不是被 240 点上限截成约 4 分钟。 */
+export const TIMELINE_BUFFER_CAP = 4000;
+
+export function downsamplePoints(points: TimelinePoint[], maxPoints: number): TimelinePoint[] {
+  if (points.length <= maxPoints || maxPoints < 1) return points;
+  const buckets: TimelinePoint[] = [];
+  const per = points.length / maxPoints;
+  for (let b = 0; b < maxPoints; b++) {
+    const start = Math.floor(b * per);
+    const end = Math.min(points.length, Math.floor((b + 1) * per));
+    if (end <= start) continue;
+    let sum = 0;
+    let cnt = 0;
+    for (let k = start; k < end; k++) {
+      const v = points[k].rtt;
+      if (typeof v === 'number' && v >= 0) { sum += v; cnt++; }
+    }
+    const last = points[end - 1];
+    buckets.push({ i: last.i, rtt: cnt > 0 ? sum / cnt : null, t: last.t });
+  }
+  return buckets;
+}
+
+/* 时间坐标：有 t 用毫秒时间戳；没有 t 时退化为序号 × 1000（1 点 ≈ 1 秒，
+   与老数据 / 旧调用方兼容）。缩放与平移全部锚定在这个时间坐标上，而不是
+   数组下标 —— 新点进来时，已缩放的视图不会把旧点滑出视野。 */
+const coordOf = (d: TimelinePoint): number => (typeof d.t === 'number' ? d.t : d.i * 1000);
+
 /**
- * RTT 时间轴（v3）：Phase 1 的延迟折线 + 超时竖线 + 均值线 + P95 虚线 +
- * 50/150ms 分级阈值线 + 悬停十字线全部保留；新增时间窗口（60秒 / 5分钟 /
+ * RTT 时间轴（v4）：Phase 1 的延迟折线 + 超时竖线 + 均值线 + P95 虚线 +
+ * 50/150ms 分级阈值线 + 悬停十字线全部保留；时间窗口（60秒 / 5分钟 /
  * 1小时 / 全部）与滚轮缩放 + 拖拽平移 + 重置。
  *
- * 时间：TimelinePoint.t 为毫秒时间戳（调用方在收到回包时记 Date.now()）。
- * 没有 t 时退化为序号顺序，并按 1 点 ≈ 1 秒估算窗口（老数据 / 旧调用方兼容）。
  * 统计（最大值 / 均值 / P95）按当前可见窗口计算，而不是全量历史。
  *
- * 性能：与 Phase 1 相同，纯 SVG + memo 化计算，默认最多 240 点；窗口过滤与
- * 缩放只改本地 state，不触发上层重渲染。注意：240 点上限意味着 1 小时窗口
- * 实际只覆盖缓冲区内的最近 240 点（1 秒间隔 ≈ 4 分钟）；要真覆盖 1 小时，
- * 调用方需把 history 换成降采样环形缓冲（见 App.tsx 的 TODO）。
+ * 性能：纯 SVG + memo 化计算，渲染最多 maxPoints（默认 240）点；窗口过滤与
+ * 缩放只改本地 state，不触发上层重渲染。1 小时窗口靠 App.tsx 的 3600 点
+ * 环形缓冲 + 这里的时间分桶降采样真实覆盖约 1 小时。
  *
  * 颜色走 CSS 变量（--atkk-chart-line / --atkk-ok / --atkk-warn /
  * --atkk-bad / --atkk-line / --atkk-muted），琥珀 / 青瓷两版自动换色。
- * 无动画：缩放 / 平移直接改 viewBox 坐标，不挂 transition；遵循
+ * 无动画：缩放 / 平移直接改坐标，不挂 transition；遵循
  * prefers-reduced-motion（本组件本来就没有动效）。
  */
 /* ==========================================================================
@@ -41,7 +70,7 @@ export function buildTimelineSvg(
 ): string {
   const width = opts?.width ?? 760;
   const height = opts?.height ?? 180;
-  const data = points.slice(-(opts?.maxPoints ?? 240));
+  const data = downsamplePoints(points, opts?.maxPoints ?? 240);
   if (!data.length) return '';
   const line = opts?.lineColor ?? '#2563eb';
   const rtts = data.map((d) => d.rtt).filter((v): v is number => typeof v === 'number' && v >= 0);
@@ -90,62 +119,72 @@ export function Timeline({
   const wrapRef = useRef<HTMLDivElement>(null);
   const [hover, setHover] = useState<number | null>(null);
   const [win, setWin] = useState<WindowKey>(defaultWindow);
-  /* view 为 null = 跟随当前窗口；一旦滚轮缩放 / 拖拽平移就定住，直到重置或切窗口 */
-  const [view, setView] = useState<{ lo: number; hi: number } | null>(null);
+  /* view 为 null = 跟随当前窗口；一旦滚轮缩放 / 拖拽平移就按绝对时间定住，
+     直到重置或切窗口。存的是时间坐标（毫秒），不是数组下标。 */
+  const [view, setView] = useState<{ t0: number; t1: number } | null>(null);
   const [dragging, setDragging] = useState(false);
-  const dragRef = useRef<{ x0: number; lo: number; hi: number; width: number } | null>(null);
+  const dragRef = useRef<{ x0: number; t0: number; t1: number; width: number } | null>(null);
 
-  const data = useMemo(() => points.slice(-maxPoints), [points, maxPoints]);
+  /* 缓冲区：最多留 TIMELINE_BUFFER_CAP 点（1 秒间隔 ≈ 66 分钟），
+     渲染时再按时间分桶降采样到 maxPoints。 */
+  const data = useMemo(() => points.slice(-TIMELINE_BUFFER_CAP), [points]);
   const n = data.length;
   const w = 100;
 
-  /* ---- 窗口：按时间戳过滤；无时间戳时按序号退化（1 点 ≈ 1 秒） ---- */
+  /* 坐标与步长：无时间戳时 1 点 ≈ 1 秒 */
+  const coords = useMemo(() => data.map(coordOf), [data]);
   const hasTime = useMemo(() => data.some((d) => typeof d.t === 'number'), [data]);
-  const winRange = useMemo(() => {
-    if (n === 0) return { lo: 0, hi: -1 };
-    const spec = WINDOWS.find((x) => x.key === win) || WINDOWS[WINDOWS.length - 1];
-    if (spec.seconds === null) return { lo: 0, hi: n - 1 };
-    if (hasTime) {
-      const end = data[n - 1].t as number;
-      const start = end - spec.seconds * 1000;
-      let lo = 0;
-      while (lo < n && (data[lo].t as number) < start) lo++;
-      return { lo: Math.min(lo, n - 1), hi: n - 1 };
-    }
-    return { lo: Math.max(0, n - 1 - spec.seconds), hi: n - 1 };
-  }, [data, n, win, hasTime]);
+  const firstCoord = n ? coords[0] : 0;
+  const lastCoord = n ? coords[n - 1] : 0;
+  const stepMs = n > 1 ? Math.max(1, (lastCoord - firstCoord) / (n - 1)) : 1000;
+  /* 最小缩放跨度：至少 5 个采样步，避免缩到 1 个点 */
+  const MIN_SPAN_MS = 5 * stepMs;
 
-  /* ---- 可见区间：view 被夹到窗口内，最少保留 5 个点 ---- */
-  const MIN_SPAN = 5;
+  /* ---- 窗口：按时间坐标过滤 ---- */
+  const winRange = useMemo(() => {
+    if (n === 0) return { t0: 0, t1: -1 };
+    const spec = WINDOWS.find((x) => x.key === win) || WINDOWS[WINDOWS.length - 1];
+    if (spec.seconds === null) return { t0: firstCoord, t1: lastCoord };
+    return { t0: lastCoord - spec.seconds * 1000, t1: lastCoord };
+  }, [n, win, firstCoord, lastCoord]);
+
+  /* ---- 可见区间：缩放视图锚定绝对时间，只夹到数据全集内，不夹到滑动窗口内
+     —— 这样新点进来时，已缩放的视图不会把旧点滑出视野；切窗口 / 重置才跟随。 */
   const range = useMemo(() => {
-    if (n === 0) return { lo: 0, hi: -1 };
+    if (n === 0) return { t0: 0, t1: -1 };
     if (!view) return winRange;
-    let lo = Math.max(winRange.lo, Math.min(view.lo, winRange.hi));
-    let hi = Math.max(winRange.lo, Math.min(view.hi, winRange.hi));
-    if (hi - lo < MIN_SPAN - 1) {
-      const mid = Math.round((lo + hi) / 2);
-      lo = Math.max(winRange.lo, mid - Math.floor((MIN_SPAN - 1) / 2));
-      hi = Math.min(winRange.hi, lo + MIN_SPAN - 1);
-      lo = Math.max(winRange.lo, hi - (MIN_SPAN - 1));
+    let t0 = Math.max(firstCoord, Math.min(view.t0, lastCoord));
+    let t1 = Math.max(firstCoord, Math.min(view.t1, lastCoord));
+    if (t1 - t0 < MIN_SPAN_MS) {
+      const mid = (t0 + t1) / 2;
+      t0 = Math.max(firstCoord, mid - MIN_SPAN_MS / 2);
+      t1 = Math.min(lastCoord, t0 + MIN_SPAN_MS);
+      t0 = Math.max(firstCoord, t1 - MIN_SPAN_MS);
     }
-    return { lo, hi };
-  }, [view, winRange, n]);
-  const { lo, hi } = range;
-  const span = Math.max(1, hi - lo);
+    return { t0, t1 };
+  }, [view, winRange, n, firstCoord, lastCoord, MIN_SPAN_MS]);
+  const { t0, t1 } = range;
+  const spanMs = Math.max(1, t1 - t0);
   /* 供滚轮监听（原生非被动监听，需读最新值又不想反复重绑） */
   const rangeRef = useRef(range);
   rangeRef.current = range;
-  const winRangeRef = useRef(winRange);
-  winRangeRef.current = winRange;
+  const dataExtentRef = useRef({ first: firstCoord, last: lastCoord, minSpan: MIN_SPAN_MS });
+  dataExtentRef.current = { first: firstCoord, last: lastCoord, minSpan: MIN_SPAN_MS };
 
-  const vis = useMemo(() => (n === 0 || hi < lo ? [] : data.slice(lo, hi + 1)), [data, lo, hi, n]);
+  /* 可见点：先按时间过滤，再分桶降采样到 maxPoints */
+  const vis = useMemo(() => {
+    if (n === 0 || t1 < t0) return [];
+    const filtered = data.filter((d, idx) => coords[idx] >= t0 && coords[idx] <= t1);
+    return downsamplePoints(filtered, maxPoints);
+  }, [data, coords, t0, t1, n, maxPoints]);
+  const visCoords = useMemo(() => vis.map(coordOf), [vis]);
 
   const rtts = vis.map((d) => d.rtt).filter((v): v is number => typeof v === 'number' && v >= 0);
   const max = Math.max(10, ...rtts) * 1.12;
   const avg = rtts.length ? rtts.reduce((s, v) => s + v, 0) / rtts.length : null;
   const sorted = [...rtts].sort((a, b) => a - b);
   const p95 = sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] : null;
-  const xOf = (idx: number) => ((idx - lo) / span) * w;
+  const xOfCoord = (c: number) => ((c - t0) / spanMs) * w;
   const yOf = (v: number) => height - 4 - (Math.min(v, max) / max) * (height - 10);
   const tierOf = (v: number | null | undefined) =>
     v === null || v === undefined ? 'bad' : v < 50 ? 'ok' : v <= 150 ? 'warn' : 'bad';
@@ -153,45 +192,55 @@ export function Timeline({
   let path = '';
   let pen = false;
   vis.forEach((d, k) => {
-    const idx = lo + k;
+    const x = xOfCoord(visCoords[k]);
     if (d.rtt === null || d.rtt === undefined) { pen = false; return; }
-    path += `${pen ? ' L' : ' M'}${xOf(idx).toFixed(2)} ${yOf(d.rtt).toFixed(2)}`;
+    path += `${pen ? ' L' : ' M'}${x.toFixed(2)} ${yOf(d.rtt).toFixed(2)}`;
     pen = true;
   });
 
-  const idxAtRatio = (ratio: number) =>
-    Math.max(lo, Math.min(hi, lo + Math.round(ratio * span)));
+  /* 悬停：按时间坐标找最近的可见点（vis 已降采样，线性扫最多 240 点） */
+  const idxAtRatio = (ratio: number) => {
+    if (!vis.length) return 0;
+    const target = t0 + ratio * spanMs;
+    let best = 0;
+    let bestDist = Math.abs(visCoords[0] - target);
+    for (let k = 1; k < visCoords.length; k++) {
+      const dist = Math.abs(visCoords[k] - target);
+      if (dist < bestDist) { bestDist = dist; best = k; }
+    }
+    return best;
+  };
 
   const onMove = (e: React.MouseEvent) => {
     const el = wrapRef.current;
-    if (!el || span < 1) return;
+    if (!el || spanMs < 1) return;
     const rect = el.getBoundingClientRect();
     const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     setHover(idxAtRatio(ratio));
   };
 
-  /* ---- 滚轮缩放：以光标为中心；原生监听 + preventDefault，避免页面滚动 ---- */
+  /* ---- 滚轮缩放：以光标所在时间为中心；原生监听 + preventDefault，避免页面滚动 ---- */
   useEffect(() => {
     const el = wrapRef.current;
     if (!el) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       const r = rangeRef.current;
-      const wr = winRangeRef.current;
-      const curSpan = Math.max(1, r.hi - r.lo);
+      const ext = dataExtentRef.current;
+      const curSpan = Math.max(1, r.t1 - r.t0);
       if (curSpan < 1) return;
       const rect = el.getBoundingClientRect();
       const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-      const center = r.lo + ratio * curSpan;
+      const center = r.t0 + ratio * curSpan;
       const factor = e.deltaY < 0 ? 0.8 : 1.25;
-      const nextSpan = Math.max(MIN_SPAN - 1, Math.min(wr.hi - wr.lo, Math.round(curSpan * factor)));
-      let nlo = Math.round(center - ratio * nextSpan);
-      let nhi = nlo + nextSpan;
-      if (nlo < wr.lo) { nhi += wr.lo - nlo; nlo = wr.lo; }
-      if (nhi > wr.hi) { nlo -= nhi - wr.hi; nhi = wr.hi; }
-      nlo = Math.max(wr.lo, nlo);
-      nhi = Math.min(wr.hi, nhi);
-      setView({ lo: nlo, hi: nhi });
+      const nextSpan = Math.max(ext.minSpan, Math.min(ext.last - ext.first, curSpan * factor));
+      let nt0 = center - ratio * nextSpan;
+      let nt1 = nt0 + nextSpan;
+      if (nt0 < ext.first) { nt1 += ext.first - nt0; nt0 = ext.first; }
+      if (nt1 > ext.last) { nt0 -= nt1 - ext.last; nt1 = ext.last; }
+      nt0 = Math.max(ext.first, nt0);
+      nt1 = Math.min(ext.last, nt1);
+      setView({ t0: nt0, t1: nt1 });
       setHover(null);
     };
     el.addEventListener('wheel', onWheel, { passive: false });
@@ -203,23 +252,23 @@ export function Timeline({
   const onMouseDown = (e: React.MouseEvent) => {
     if (e.button !== 0) return;
     const el = wrapRef.current;
-    if (!el || span < 1) return;
-    dragRef.current = { x0: e.clientX, lo, hi, width: el.getBoundingClientRect().width };
+    if (!el || spanMs < 1) return;
+    dragRef.current = { x0: e.clientX, t0, t1, width: el.getBoundingClientRect().width };
     setDragging(true);
   };
   useEffect(() => {
     if (!dragging) return;
     const onDragMove = (e: MouseEvent) => {
       const d = dragRef.current;
-      const wr = winRangeRef.current;
+      const ext = dataExtentRef.current;
       if (!d || !d.width) return;
-      const curSpan = d.hi - d.lo;
-      let shift = -Math.round(((e.clientX - d.x0) / d.width) * curSpan);
-      let nlo = d.lo + shift;
-      let nhi = d.hi + shift;
-      if (nlo < wr.lo) { nhi += wr.lo - nlo; nlo = wr.lo; }
-      if (nhi > wr.hi) { nlo -= nhi - wr.hi; nhi = wr.hi; }
-      setView({ lo: Math.max(wr.lo, nlo), hi: Math.min(wr.hi, nhi) });
+      const curSpan = d.t1 - d.t0;
+      const shift = -((e.clientX - d.x0) / d.width) * curSpan;
+      let nt0 = d.t0 + shift;
+      let nt1 = d.t1 + shift;
+      if (nt0 < ext.first) { nt1 += ext.first - nt0; nt0 = ext.first; }
+      if (nt1 > ext.last) { nt0 -= nt1 - ext.last; nt1 = ext.last; }
+      setView({ t0: Math.max(ext.first, nt0), t1: Math.min(ext.last, nt1) });
     };
     const onDragEnd = () => { dragRef.current = null; setDragging(false); };
     window.addEventListener('mousemove', onDragMove);
@@ -233,7 +282,7 @@ export function Timeline({
   const resetView = () => { setView(null); setHover(null); };
   const changeWindow = (k: WindowKey) => { setWin(k); setView(null); setHover(null); };
 
-  const hoverPoint = hover !== null ? data[hover] : null;
+  const hoverPoint = hover !== null ? vis[hover] : null;
   const hoverTier = hoverPoint ? tierOf(hoverPoint.rtt) : null;
   const fmtTime = (t?: number) =>
     typeof t === 'number' ? new Date(t).toLocaleTimeString('zh-CN', { hour12: false }) : null;
@@ -285,7 +334,7 @@ export function Timeline({
               stroke="var(--atkk-warn, #d97706)" strokeWidth={0.7} strokeDasharray="2 3" opacity={0.45} vectorEffect="non-scaling-stroke" />
           ))}
           {showLoss && vis.map((d, k) => (d.rtt === null || d.rtt === undefined)
-            ? <line key={`l${lo + k}`} x1={xOf(lo + k)} x2={xOf(lo + k)} y1={2} y2={height - 2} stroke="var(--atkk-bad, #f43f5e)" strokeWidth={0.8} opacity={0.55} vectorEffect="non-scaling-stroke" />
+            ? <line key={`l${d.i}-${k}`} x1={xOfCoord(visCoords[k])} x2={xOfCoord(visCoords[k])} y1={2} y2={height - 2} stroke="var(--atkk-bad, #f43f5e)" strokeWidth={0.8} opacity={0.55} vectorEffect="non-scaling-stroke" />
             : null)}
           {avg !== null && (
             <line x1={0} x2={w} y1={yOf(avg)} y2={yOf(avg)} stroke="#8b5cf6" strokeWidth={0.8} strokeDasharray="3 3" opacity={0.65} vectorEffect="non-scaling-stroke" />
@@ -294,18 +343,18 @@ export function Timeline({
             <line x1={0} x2={w} y1={yOf(p95)} y2={yOf(p95)} stroke="var(--atkk-warn, #d97706)" strokeWidth={0.8} strokeDasharray="5 3" opacity={0.7} vectorEffect="non-scaling-stroke" />
           )}
           {path && <path d={path.trim()} fill="none" stroke="var(--atkk-chart-line, #2563eb)" strokeWidth={strokeWidth} strokeLinejoin="round" strokeLinecap="round" vectorEffect="non-scaling-stroke" />}
-          {hover !== null && hover >= lo && hover <= hi && (
+          {hover !== null && hoverPoint && (
             <g>
-              <line x1={xOf(hover)} x2={xOf(hover)} y1={2} y2={height - 2} stroke="rgba(100,116,139,0.5)" strokeWidth={0.7} vectorEffect="non-scaling-stroke" />
-              {hoverPoint && hoverPoint.rtt !== null && hoverPoint.rtt !== undefined && (
-                <circle cx={xOf(hover)} cy={yOf(hoverPoint.rtt)} r={1.6} fill="var(--atkk-chart-line, #2563eb)" stroke="#fff" strokeWidth={0.6} />
+              <line x1={xOfCoord(visCoords[hover])} x2={xOfCoord(visCoords[hover])} y1={2} y2={height - 2} stroke="rgba(100,116,139,0.5)" strokeWidth={0.7} vectorEffect="non-scaling-stroke" />
+              {hoverPoint.rtt !== null && hoverPoint.rtt !== undefined && (
+                <circle cx={xOfCoord(visCoords[hover])} cy={yOf(hoverPoint.rtt)} r={1.6} fill="var(--atkk-chart-line, #2563eb)" stroke="#fff" strokeWidth={0.6} />
               )}
             </g>
           )}
         </svg>
         {hoverPoint && (
           <div className="pointer-events-none absolute top-1 z-10 whitespace-nowrap rounded-md border border-slate-200 bg-white/95 px-1.5 py-0.5 font-mono text-[10px] text-slate-700 shadow-sm"
-            style={{ left: `${Math.min(78, Math.max(0, ((hover! - lo) / span) * 100))}%` }}>
+            style={{ left: `${Math.min(78, Math.max(0, ((visCoords[hover!] - t0) / spanMs) * 100))}%` }}>
             #{hoverPoint.i} · {hoverPoint.rtt === null || hoverPoint.rtt === undefined ? `超时` : `${hoverPoint.rtt}${unit} · ${hoverTier === 'ok' ? '正常' : hoverTier === 'warn' ? '偏高' : '异常'}`}{fmtTime(hoverPoint.t) ? ` · ${fmtTime(hoverPoint.t)}` : ''}
           </div>
         )}
