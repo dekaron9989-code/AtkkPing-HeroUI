@@ -19,7 +19,9 @@ export type Config = {
     enabled: boolean; lossPct: number; rttMs: number; cooldownSec: number; webhook: string;
     /* Phase 2 alert channels: only the selected dingtalk/wecom/telegram fires; generic webhook always fires when set. Telegram needs token + chat_id, not a URL. */
     channel: 'generic' | 'dingtalk' | 'wecom' | 'telegram';
-    dingtalkUrl: string; wecomUrl: string; telegramBotToken: string; telegramChatId: string;
+    dingtalkUrl: string; dingtalkSecret: string; wecomUrl: string; telegramBotToken: string; telegramChatId: string;
+    /* Phase 3 · 钉钉加签 secret：只存本地 settings.json，UI 密码框、不显示、不记日志；
+       签名由宿主（host/Program.cs DingTalkSign）在 C# 内算，不进前端 JS。 */
     exportLines: number;
   };
   logEnabled: boolean;
@@ -96,7 +98,7 @@ export const DEFAULT_CONFIG: Config = {
   stopOn: { enabled: false, count: 1, mode: 'total' },
   stopAfterSeconds: { enabled: false, seconds: 4 },
   stopOnError: false,
-  alert: { enabled: false, lossPct: 50, rttMs: 500, cooldownSec: 60, webhook: '', channel: 'generic', dingtalkUrl: '', wecomUrl: '', telegramBotToken: '', telegramChatId: '', exportLines: 50 },
+  alert: { enabled: false, lossPct: 50, rttMs: 500, cooldownSec: 60, webhook: '', channel: 'generic', dingtalkUrl: '', dingtalkSecret: '', wecomUrl: '', telegramBotToken: '', telegramChatId: '', exportLines: 50 },
   logEnabled: false,
   ttl: 32,
   dataSize: 32,

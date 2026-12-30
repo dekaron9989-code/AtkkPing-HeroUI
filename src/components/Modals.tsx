@@ -210,6 +210,10 @@ export function Modals({ modal, onClose, config, patch, patchNested,
             placeholder="https://oapi.dingtalk.com/robot/send?access_token=…"
             classNames={{ inputWrapper: 'h-9 min-h-9 rounded-lg border border-slate-200 bg-white shadow-none data-[hover=true]:border-blue-300 group-data-[focus=true]:border-blue-500', input: 'font-mono !text-[12px] text-slate-800 placeholder:text-slate-400' }} />
           {config.alert.dingtalkUrl.trim() && <div className="mt-1 font-mono text-[10.5px] text-slate-400">已填：{maskEndpoint(config.alert.dingtalkUrl)}</div>}
+          <Input size="sm" type="password" value={config.alert.dingtalkSecret || ''} onValueChange={(v) => patchNested('alert', { dingtalkSecret: v })}
+            placeholder="加签 Secret（可选；机器人开启“加签”时填，留空则不加签）"
+            classNames={{ inputWrapper: 'mt-2 h-9 min-h-9 rounded-lg border border-slate-200 bg-white shadow-none data-[hover=true]:border-blue-300 group-data-[focus=true]:border-blue-500', input: 'font-mono !text-[12px] text-slate-800 placeholder:text-slate-400' }} />
+          {config.alert.dingtalkSecret && config.alert.dingtalkSecret.trim() && <div className="mt-1 font-mono text-[10.5px] text-slate-400">加签 Secret 已填（只存本机 settings.json，不显示、不记日志；签名由宿主计算）</div>}
           {alertTest?.ch === 'dingtalk' && !alertTest.busy && <div className={`mt-1 text-[11.5px] ${alertTest.ok ? 'text-emerald-600' : 'text-rose-600'}`}>{alertTest.msg}</div>}
         </div>
 
@@ -265,7 +269,7 @@ export function Modals({ modal, onClose, config, patch, patchNested,
         <div className="mt-2 rounded-lg border border-slate-200/70 bg-slate-50/70 px-2.5 py-2 text-[11px] leading-[1.65] text-slate-500">
           地址与 Token 只保存在本机 %APPDATA%\AtkkPingHeroUI\settings.json，不上传、不记日志；界面与提示里只显示脱敏后的地址。
           <br />Telegram 需先在 @BotFather 创建机器人拿到 Token，再把机器人拉进群（或私聊它）拿到 chat_id；chat_id 也可以是 @频道名。
-          <br />钉钉机器人若开启“关键词”安全设置，正文需含关键词（默认标题含“告警”）；开启加签时本程序不做签名，请改用关键词 / IP 白名单。
+          <br />钉钉机器人若开启“关键词”安全设置，正文需含关键词（默认标题含“告警”）；开启“加签”时在上方填 Secret，签名由宿主在 C# 内计算，不经过前端。
         </div>
       </StaticModal>
 

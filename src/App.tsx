@@ -2,9 +2,19 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Button, addToast } from '@heroui/react';
 import { ShieldAlert } from 'lucide-react';
 import { atkk } from './bridge';
-import { SessionsPanel } from './Sessions';
+import { SessionsPanel, loadSnapshots, saveSnapshots } from './Sessions';
+import { SchedulesPanel } from './components/Schedules';
+import {
+  buildProbeConfig, loadSchedules, parseSchedulesFromSettings, saveSchedules,
+  type Schedule,
+} from './scheduler';
+import { SyncDialog } from './components/SyncDialog';
+import {
+  applyBundleToState, buildSyncBundle, collectSyncState, serializeBundle, stashBackup,
+  SECRET_ALERT_FIELDS, type ImportMode, type SyncBundle,
+} from './sync';
 import { buildTimelineSvg } from './Timeline';
-import { TcpPanel, HttpPanel, MtrPanel, BatchPanel, SubnetPanel } from './Probes';
+import { TcpPanel, HttpPanel, MtrPanel, BatchPanel, SubnetPanel, type TcpPrefill } from './Probes';
 import { MultiPanel } from './MultiPanel';
 import { PaneGrip, useSideWidth } from './pane';
 import {
@@ -39,7 +49,8 @@ export default function App() {
   const [history, setHistory] = useState<HistoryPoint[]>([]);
   const [status, setStatus] = useState<'idle' | 'running' | 'stopped'>('idle');
   const [filter, setFilter] = useState<'all' | 'reply' | 'timeout' | 'error'>('all');
-  const [modal, setModal] = useState<null | 'dataSize' | 'pingLog' | 'notice' | 'about' | 'permission' | 'preset' | 'alert'>(null);
+  const [modal, setModal] = useState<null | 'dataSize' | 'pingLog' | 'notice' | 'about' | 'permission' | 'preset' | 'alert' | 'sync'>(null);
+  const [syncTab, setSyncTab] = useState<'export' | 'import'>('export');
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const updBusy = useRef(false);
@@ -54,6 +65,13 @@ export default function App() {
   const [ctxPos, setCtxPos] = useState<{ left: number; top: number }>({ left: -9999, top: -9999 });
   const ctxRef = useRef<HTMLDivElement>(null);
   const [mode, setMode] = useState<Mode>('icmp');
+  /* Phase 3 P2：子网面板“查端口”跳转用的 TCP 预填（host + 端口段 + nonce）。 */
+  const [tcpPrefill, setTcpPrefill] = useState<TcpPrefill>(null);
+  const jumpToTcp = useCallback((ip: string) => {
+    atkk.stop(); setStatus('idle'); setCtx(null);
+    setTcpPrefill({ host: ip, portFrom: 80, portTo: 443, nonce: Date.now() });
+    setMode('tcp'); patchNested('ui', { mode: 'tcp' } as any);
+  }, []);
   const [miniOn, setMiniOn] = useState(false);
   const [ipLookup, setIpLookup] = useState<{ open: boolean; ip: string }>({ open: false, ip: '' });
   /* v1.4.5：主题、结果区跟随、虚拟滚动、参数预设 */
@@ -76,6 +94,11 @@ export default function App() {
   const [vScroll, setVScroll] = useState(0);
   const [vHeight, setVHeight] = useState(420);
   const [presets, setPresets] = useState<Preset[]>(() => loadPresets());
+  /* Phase 3 · 定时任务：主存 localStorage（atkk_schedules_v1），并随配置一起
+     镜像进 settings.json（见下方 saveConfig / loadConfig 分支）。 */
+  const [schedules, setSchedules] = useState<Schedule[]>(() => loadSchedules());
+  const configRef = useRef(config);
+  configRef.current = config;
   const [presetName, setPresetName] = useState('');
   const [presetSel, setPresetSel] = useState('');
   const side = useSideWidth('icmp', 386);
@@ -154,16 +177,27 @@ export default function App() {
     (async () => {
       try {
         const saved = await atkk.loadConfig();
-        if (saved && Object.keys(saved).length) setConfig({
-          ...DEFAULT_CONFIG, ...saved,
-          stopOn: { ...DEFAULT_CONFIG.stopOn, ...(saved.stopOn || {}) },
-          stopAfterSeconds: { ...DEFAULT_CONFIG.stopAfterSeconds, ...(saved.stopAfterSeconds || {}) },
-          sourceIp: saved.sourceIp || '',
-          logSettings: { ...DEFAULT_CONFIG.logSettings, ...(saved.logSettings || {}) },
-          ui: { ...DEFAULT_CONFIG.ui, ...(saved.ui || {}) },
+        if (saved && Object.keys(saved).length) {
+          /* 定时任务：localStorage 为主；若本机 localStorage 为空而 settings.json
+             里有镜像（换过浏览器缓存/重装后首次打开），采用镜像。 */
+          const fromSettings = parseSchedulesFromSettings(saved);
+          if (fromSettings.length && loadSchedules().length === 0) {
+            setSchedules(fromSettings);
+            saveSchedules(fromSettings);
+          }
+          const { schedules: _sched, ...rest } = saved;
+          setConfig({
+          ...DEFAULT_CONFIG, ...rest,
+          stopOn: { ...DEFAULT_CONFIG.stopOn, ...(rest.stopOn || {}) },
+          stopAfterSeconds: { ...DEFAULT_CONFIG.stopAfterSeconds, ...(rest.stopAfterSeconds || {}) },
+          sourceIp: rest.sourceIp || '',
+          logSettings: { ...DEFAULT_CONFIG.logSettings, ...(rest.logSettings || {}) },
+          alert: { ...DEFAULT_CONFIG.alert, ...((rest as any).alert || {}) },
+          ui: { ...DEFAULT_CONFIG.ui, ...(rest.ui || {}) },
         });
-        const savedMode = (saved.ui && (saved.ui as any).mode) || '';
+        const savedMode = (rest.ui && (rest.ui as any).mode) || '';
         if (['icmp', 'tcp', 'http', 'mtr', 'batch', 'subnet', 'multi'].indexOf(savedMode) >= 0) setMode(savedMode);
+        }
         setLocalIp(await atkk.getLocalIp());
         setIfaces(await atkk.getInterfaces());
         try { const gw = await atkk.getGateway(); if (gw) setGateway(gw); } catch {}
@@ -181,7 +215,9 @@ export default function App() {
           id, line: ev.line, level: ev.level, category: ev.category, seq: ev.seq, rtt: ev.rtt, size: ev.size, tooLate: ev.tooLate,
         }]);
         if (ev.seq !== undefined) {
-          setHistory((prev) => [...prev.slice(-239), {
+          /* Phase 3 · 1 小时窗口：history 是 3600 点环形缓冲（1 秒间隔 ≈ 1 小时），
+             Timeline 按时间分桶降采样到 240 点渲染，不再是 240 点硬截断。 */
+          setHistory((prev) => [...prev.slice(-3599), {
             seq: ev.seq,
             rtt: ev.level === 'reply' || ev.level === 'latelate' ? ev.rtt : null,
             size: ev.size || 0,
@@ -253,9 +289,33 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const t = setTimeout(() => atkk.saveConfig(config).catch(() => {}), 350);
+    /* 配置 + 定时任务一起存：宿主 SaveConfig 把整个 JSON 合并进 settings.json，
+       schedules 只是多一个顶层键，宿主不解析它；前端 loadConfig 时再读回。
+       手动 Start 走的 config 不含 schedules（见 startScheduledProbe），
+       所以探测参数里不会多出无关字段。 */
+    const t = setTimeout(() => atkk.saveConfig({ ...config, schedules } as any).catch(() => {}), 350);
     return () => clearTimeout(t);
-  }, [config]);
+  }, [config, schedules]);
+
+  /* Phase 3 · 定时任务启动入口（SchedulesPanel 的引擎调用）：
+     icmp 同步进主界面（目标/次数可见、结果进主控制台）；multi/http 直接按
+     各面板的 start 形状发给宿主，不强行切模式。 */
+  const startScheduledProbe = useCallback(async (s: Schedule): Promise<{ ok: boolean; error?: string }> => {
+    const cfg = buildProbeConfig(s, configRef.current);
+    try {
+      if (s.kind === 'icmp') {
+        setLines([]); setHistory([]); setStats(EMPTY_STATS); setFilter('all'); setLogPath('');
+        setFollow(true); setVScroll(0);
+        setConfig(cfg);
+        const res = await atkk.start(cfg);
+        return res || { ok: false, error: '宿主无返回' };
+      }
+      const res = await atkk.start(cfg);
+      return res || { ok: false, error: '宿主无返回' };
+    } catch (e: any) {
+      return { ok: false, error: (e && e.message) || String(e) };
+    }
+  }, []);
 
   const handleStart = useCallback(async () => {
     const h = config.host.trim();
@@ -451,7 +511,7 @@ export default function App() {
     /* P1-e：报告里嵌一张 RTT 折线内联 SVG（与 Timeline 同一套数学，导出时刻的
        静态快照，不依赖外部图片文件；折线色跟当前主题走）。 */
     const chartLine = THEME_TOKENS[resolvedTheme]?.['--atkk-chart-line'] || '#2563eb';
-    const chartPts = history.slice(-240).map((p) => ({ i: p.seq, rtt: p.rtt }));
+    const chartPts = history.slice(-3600).map((p) => ({ i: p.seq, rtt: p.rtt, t: p.t }));
     const chartSvg = chartPts.length ? buildTimelineSvg(chartPts, { lineColor: chartLine }) : '';
     const chartHtml = chartSvg
       ? `<h2>RTT 趋势图（最近 ${chartPts.length} 个点）</h2><div style="overflow-x:auto">${chartSvg}</div>`
@@ -495,20 +555,57 @@ export default function App() {
     addToast({ title: r.ok ? '报告已导出' : r.canceled ? '已取消' : '导出失败', description: r.ok ? r.path : r.error, color: r.ok ? 'success' : 'danger', timeout: 4200 });
   }, [lines, stats, config, version, history, resolvedTheme]);
 
-  const doExportConfig = useCallback(async () => {
-    const r = await atkk.exportConfig();
-    addToast({ title: r.ok ? '配置已导出' : r.canceled ? '已取消' : '导出失败', description: r.ok ? r.path : r.error, color: r.ok ? 'success' : 'danger', timeout: 4200 });
-  }, []);
+  /* Phase 3 · P2 配置同步（本地文件，无云端）：导出 / 导入共用一个对话框，
+     替代旧的宿主 ExportConfigAsync / ImportConfigAsync（只搬 settings.json、
+     不校验、不备份、密钥明文入库）。设置写回 settings.json 靠下面已有的
+     saveConfig 防抖 effect；快照列表写 localStorage 后，Sessions 面板下次
+     打开时读到新列表。 */
+  const syncCounts = useMemo(() => ({
+    presets: presets.length,
+    favourites: favHosts.length,
+    recentHosts: recentHosts.length,
+    snapshots: loadSnapshots().length,
+    hasSecrets: SECRET_ALERT_FIELDS.some((k) => (config.alert as any)[k]),
+  }), [presets, favHosts, recentHosts, config.alert]);
 
-  const doImportConfig = useCallback(async () => {
-    const r = await atkk.importConfig();
-    if (r.ok) {
-      addToast({ title: '配置已导入', description: '即将重载界面', color: 'success', timeout: 1600 });
-      setTimeout(() => { try { location.reload(); } catch { } }, 700);
-    } else if (!r.canceled) {
-      addToast({ title: '导入失败', description: r.error, color: 'danger', timeout: 4200 });
+  const doExportSync = useCallback(async (includeSecrets: boolean) => {
+    const state = collectSyncState(config, themeMode, motionMode, version);
+    const text = serializeBundle(buildSyncBundle(state, includeSecrets));
+    const fileName = `AtkkPing-sync-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '')}.json`;
+    const r = await atkk.exportAny(text, fileName, 'JSON 文件|*.json|所有文件|*.*');
+    if (r.ok) return r;
+    // 宿主不可用（浏览器里开发预览）时走浏览器下载
+    if ((r.error || '').includes('未检测到宿主')) {
+      try {
+        const blob = new Blob([text], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url; a.download = fileName;
+        document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 2000);
+        return { ok: true, path: fileName };
+      } catch { /* fall through */ }
     }
-  }, []);
+    return r;
+  }, [config, themeMode, motionMode, version]);
+
+  const doApplySync = useCallback(async (bundle: SyncBundle, mode: ImportMode) => {
+    try {
+      const current = collectSyncState(config, themeMode, motionMode, version);
+      const backupText = stashBackup(current); // 先备份，再覆盖
+      const next = applyBundleToState(current, bundle, mode);
+      setConfig(next.config);
+      savePresets(next.presets);
+      setFavHosts(next.favourites); saveHostList(FAV_KEY, next.favourites);
+      setRecentHosts(next.recentHosts); saveHostList(RECENT_KEY, next.recentHosts);
+      saveSnapshots(next.snapshots);
+      if (next.themeMode !== themeMode) setThemeMode(next.themeMode);
+      if (next.motionMode !== motionMode) setMotionMode(next.motionMode);
+      return { ok: true, backupText };
+    } catch (e: any) {
+      return { ok: false, error: (e && e.message) || '导入时出错，配置未改动' };
+    }
+  }, [config, themeMode, motionMode, version, savePresets]);
 
   const doCheckUpdate = useCallback(async () => {
     if (updBusy.current) return;
@@ -686,7 +783,7 @@ export default function App() {
         onTestAlert={() => atkk.testAlert()} onAlertSettings={() => setModal('alert')}
         onPingLog={() => setModal('pingLog')}
         onPresetModal={() => setModal('preset')}
-        onExportConfig={doExportConfig} onImportConfig={doImportConfig}
+        onExportConfig={() => { setSyncTab('export'); setModal('sync'); }} onImportConfig={() => { setSyncTab('import'); setModal('sync'); }}
         onCheckUpdate={doCheckUpdate} onReset={handleReset}
         onCycleTheme={cycleTheme}
         onToggleMotion={() => setMotionMode((m) => (m === 'light' ? 'off' : 'light'))}
@@ -750,9 +847,16 @@ export default function App() {
             saveReport={saveReport} logPath={logPath}
           />
           <SessionsPanel current={stats.sent > 0 ? { target: config.host.trim(), mode: 'icmp', min: stats.min, avg: stats.avg, p95: stats.p95, loss: stats.loss, sent: stats.sent, received: stats.received } : null} />
+          {/* Phase 3 · 定时任务：挂在 ICMP 主工作区最下方（快照面板之下），仅此处
+              挂载一个计时器；应用关闭/--cli 时不运行，见 src/scheduler.ts。 */}
+          <SchedulesPanel
+            schedules={schedules} setSchedules={setSchedules}
+            isRunning={status === 'running'} config={config}
+            onStartProbe={startScheduledProbe}
+          />
         </main>
       </div>
-      ) : mode === 'tcp' ? (<TcpPanel ifaces={ifaces} />) : mode === 'http' ? (<HttpPanel ifaces={ifaces} />) : mode === 'mtr' ? (<MtrPanel onLookupIp={(v) => setIpLookup({ open: true, ip: v })} />) : mode === 'subnet' ? (<SubnetPanel localIp={localIp} />) : mode === 'multi' ? (<MultiPanel />) : (<BatchPanel />)}
+      ) : mode === 'tcp' ? (<TcpPanel ifaces={ifaces} prefill={tcpPrefill} />) : mode === 'http' ? (<HttpPanel ifaces={ifaces} />) : mode === 'mtr' ? (<MtrPanel onLookupIp={(v) => setIpLookup({ open: true, ip: v })} />) : mode === 'subnet' ? (<SubnetPanel localIp={localIp} onCheckPorts={jumpToTcp} />) : mode === 'multi' ? (<MultiPanel />) : (<BatchPanel />)}
 
       <ContextMenu
         ctx={ctx} ctxPos={ctxPos} ctxRef={ctxRef} host={config.host}
@@ -769,6 +873,10 @@ export default function App() {
         alertTest={alertTest} testAlertChannel={testAlertChannel}
         onUseIpAsTarget={(v) => { patch({ host: v }); addToast({ title: '已设为目标主机', description: v, color: 'success', timeout: 1600 }); }}
       />
+
+      <SyncDialog open={modal === 'sync'} tab={syncTab} onTab={setSyncTab}
+        counts={syncCounts} version={version}
+        onExport={doExportSync} onApply={doApplySync} onClose={() => setModal(null)} />
 
       <UpdateCard upd={upd} onClose={() => { setUpd(null); updBusy.current = false; }} />
     </div>

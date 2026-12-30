@@ -378,6 +378,36 @@ namespace AtkkPingHeroUI
 
         private readonly Dictionary<string, int> alertStreak = new Dictionary<string, int>();
 
+        /* Phase 3 · 在途告警发送：SendAlertChannels 是 fire-and-forget，GUI 进程常驻所以
+           不用等；CLI 模式进程跑完就退出，必须在返回退出码前等未完成的发送（有界超时）。
+           见 FlushAlertSends / RunCli。 */
+        private static readonly List<System.Threading.Tasks.Task> alertSendTasks = new List<System.Threading.Tasks.Task>();
+        private static readonly object alertSendLock = new object();
+
+        /* Phase 3 · MTR / 多目标面板只传 {enabled, lossPct, rttMs} 这样的小 alert 对象，
+           通道配置（webhook / dingtalk / wecom / telegram / secret / cooldownSec /
+           exportLines）都在全局 settings.json 的 alert 里。这里以全局 alert 为底，
+           面板的小对象覆盖同名字段（阈值以面板为准），再交给 MaybeAlert ——
+           于是 MTR / 多目标告警走同一套全局通道配置，不再是“最小告警对象”。
+           settings.json 读不到 / 没有 alert 时就只用面板对象（老行为）。 */
+        private Dictionary<string, object> ResolveAlertConfig(Dictionary<string, object> panelAlert)
+        {
+            var merged = new Dictionary<string, object>();
+            try
+            {
+                var saved = ReadSettingsFile();
+                object g;
+                if (saved != null && saved.TryGetValue("alert", out g))
+                {
+                    var gd = g as Dictionary<string, object>;
+                    if (gd != null) foreach (var kv in gd) merged[kv.Key] = kv.Value;
+                }
+            }
+            catch { }
+            if (panelAlert != null) foreach (var kv in panelAlert) merged[kv.Key] = kv.Value;
+            return merged;
+        }
+
         private void MaybeAlert(Dictionary<string, object> alertCfg, string mode, string host, double lossPct, double avgMs, int sent)
         {
             if (alertCfg == null || alertCfg.Count == 0 || !GetBool(alertCfg, "enabled", false)) return;
@@ -502,7 +532,9 @@ namespace AtkkPingHeroUI
            发送规则：alert.webhook 配了就总发（保持老行为）；dingtalk/wecom/telegram
            三者只发 alert.channel 选中的那一个，三个地址可以都存着，随时切换。
            注意：钉钉机器人若开启了“关键词”安全设置，消息正文必须含关键词
-           （默认标题含“告警”二字）；若开启加签（secret），本实现不做签名，
+           （默认标题含“告警”二字）。加签（secret，Phase 3）：alert.dingtalkSecret
+           配了就在宿主内算 HMAC-SHA256 签名拼到 URL 上（见 TryBuildChannelRequest），
+           secret 只存 settings.json、不进前端 JS、不打日志；没配 secret 时不加签，
            需把机器人安全设置改成“关键词 / IP 白名单”才能收到。
            UNTESTED：以下四个通道均未用真实 webhook 实测（无可用地址，不伪造发送），
            仅按各平台公开文档的 payload 格式实现；拿到真实地址后用前端“测试发送”验证。 */
@@ -517,12 +549,29 @@ namespace AtkkPingHeroUI
                 string url, body, buildError;
                 if (!TryBuildChannelRequest(ch, alertCfg, title, msg, mode, host, lossPct, avgMs, logFile, false, out url, out body, out buildError)) continue;
                 string u = url, b = body, c = ch;
-                System.Threading.Tasks.Task.Factory.StartNew(delegate
+                var sendTask = System.Threading.Tasks.Task.Factory.StartNew(delegate
                 {
                     string err;
                     if (!PostJsonOk(u, b, out err)) Note("AlertWebhook", c + " " + MaskSecret(u) + " -> " + err);
                 });
+                lock (alertSendLock) alertSendTasks.Add(sendTask);
             }
+        }
+
+        /* 钉钉加签：HMAC-SHA256(secret, timestamp + "\n" + secret)，Base64 编码。
+           失败返回 null（调用方当作发送失败，不静默降级为不加签）。 */
+        private static string DingTalkSign(string secret, long timestamp)
+        {
+            try
+            {
+                using (var hmac = new System.Security.Cryptography.HMACSHA256(Encoding.UTF8.GetBytes(secret)))
+                {
+                    byte[] hash = hmac.ComputeHash(Encoding.UTF8.GetBytes(
+                        timestamp.ToString(CultureInfo.InvariantCulture) + "\n" + secret));
+                    return Convert.ToBase64String(hash);
+                }
+            }
+            catch { return null; }
         }
 
         /* 按通道拼出 (url, body)。mode == "test" 时不带丢包/延迟明细，只发测试文案。
@@ -560,6 +609,18 @@ namespace AtkkPingHeroUI
             {
                 string hook = GetStr(alertCfg, "dingtalkUrl", "").Trim();
                 if (hook.Length <= 8) { error = "未配置钉钉机器人 Webhook 地址"; return false; }
+                /* Phase 3 · 钉钉加签：secret（alert.dingtalkSecret）只存 settings.json，
+                   签名在宿主内算，不进前端 JS、不打日志。timestamp 取当前毫秒，
+                   sign = Base64(HMAC-SHA256(secret, timestamp + "\n" + secret)) 再 URL 编码。
+                   没配 secret 时不加签（机器人需用关键词 / IP 白名单）。 */
+                string secret = GetStr(alertCfg, "dingtalkSecret", "").Trim();
+                if (secret.Length > 0)
+                {
+                    long ts = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
+                    string sign = DingTalkSign(secret, ts);
+                    if (sign == null) { error = "钉钉加签计算失败"; return false; }
+                    hook += (hook.IndexOf('?') >= 0 ? "&" : "?") + "timestamp=" + ts.ToString(CultureInfo.InvariantCulture) + "&sign=" + Uri.EscapeDataString(sign);
+                }
                 string text = "### " + title + "\n\n" + detail.Replace("\n", "\n\n");
                 url = hook;
                 body = json.Serialize(new Dictionary<string, object>
@@ -597,6 +658,22 @@ namespace AtkkPingHeroUI
             }
             error = "未知通道：" + channel;
             return false;
+        }
+
+        /* Phase 3 · 等待在途告警发送完成（最多 timeoutMs 毫秒），供 CLI 退出前调用。
+           GUI 不需要：进程常驻，发送在后台完成。返回 false = 超时后仍有发送未完成
+           （调用方只记日志，不改变退出码：告警发送失败不该反噬探测结果）。 */
+        internal static bool FlushAlertSends(int timeoutMs)
+        {
+            System.Threading.Tasks.Task[] pending;
+            lock (alertSendLock)
+            {
+                pending = alertSendTasks.Where(t => !t.IsCompleted).ToArray();
+                alertSendTasks.Clear();
+            }
+            if (pending.Length == 0) return true;
+            try { return System.Threading.Tasks.Task.WaitAll(pending, Math.Max(0, timeoutMs)); }
+            catch { return false; }
         }
 
         /* 告警自动导出：取最近日志行（默认 50 行，alert.exportLines，0 = 关闭）写到
@@ -1569,7 +1646,9 @@ namespace AtkkPingHeroUI
 
         public void TestAlert()
         {
-            MaybeAlert(new Dictionary<string, object> { { "enabled", true }, { "lossPct", 1 }, { "rttMs", 1 }, { "cooldownSec", 10 } },
+            /* Phase 3：测试通知也走全局通道配置（否则 MTR / 多目标面板的“发送测试通知”
+               只有提示音和 toast，永远发不到钉钉 / 企业微信 / Telegram）。 */
+            MaybeAlert(ResolveAlertConfig(new Dictionary<string, object> { { "enabled", true }, { "lossPct", 1 }, { "rttMs", 1 }, { "cooldownSec", 10 } }),
                 "test", "告警测试", 100, 999, 10);
         }
 
@@ -2534,6 +2613,10 @@ namespace AtkkPingHeroUI
             /* 证书与会话信息：不管是否放行证书错误，都把协商协议、颁发者、到期天数带到结果行，
                巡检时能直接看出“证书 3 天后过期”这类隐患。 */
             string tlsProto = "", certText = "", certPolicy = "", tlsErr = "";
+            /* Phase 3 · 结构化证书字段：前端优先读 certDays / certIssuer，行文本里的
+               certText 只作展示与旧宿主兼容（前端正则解析是 fallback）。 */
+            int? certDaysLeft = null;
+            string certIssuer = "";
                     if (sock == null)
                     {
                         bool connTimeout = kind == "timeout";
@@ -2564,6 +2647,8 @@ namespace AtkkPingHeroUI
                                         if (c2 != null)
                                         {
                                             int left = (int)Math.Floor((c2.NotAfter.ToUniversalTime() - DateTime.UtcNow).TotalDays);
+                                            certDaysLeft = left;
+                                            certIssuer = CertIssuerName(c2.Issuer);
                                             certText = left < 0
                                                 ? string.Format("{0} · 已过期 {1} 天", CertIssuerName(c2.Issuer), -left)
                                                 : string.Format("{0} · 剩余 {1} 天", CertIssuerName(c2.Issuer), left);
@@ -2634,7 +2719,7 @@ namespace AtkkPingHeroUI
                                 seq, scheme.ToUpperInvariant(), scheme, host, (port == (https ? 443 : 80) ? "" : ":" + port), path, statusText, tcpMs,
                                 https ? string.Format(" | {0} {1}ms", string.IsNullOrEmpty(tlsProto) ? "TLS" : tlsProto, tlsMs) : "", ttfbMs, totalMs,
                                 string.IsNullOrEmpty(sourceIp) ? "" : " | 源IP " + sourceIp, certSuffix);
-                            Emit("line", new Dictionary<string, object> { { "line", line }, { "level", "reply" }, { "category", "ok" }, { "seq", seq }, { "rtt", totalMs }, { "size", null }, { "tooLate", false } });
+                            Emit("line", new Dictionary<string, object> { { "line", line }, { "level", "reply" }, { "category", "ok" }, { "seq", seq }, { "rtt", totalMs }, { "size", null }, { "tooLate", false }, { "certDays", certDaysLeft.HasValue ? (object)certDaysLeft.Value : null }, { "certIssuer", certIssuer } });
                             AddRecord(scheme, seq, host, ip, totalMs, 0, headBytes.Count, null, (uint)code, "ok", statusText);
                         }
                         catch (Exception ex)
@@ -2685,7 +2770,7 @@ namespace AtkkPingHeroUI
             if (proto != "tcp" && proto != "udp") proto = "icmp";
             int port = GetInt(cfg, "port", proto == "tcp" ? 443 : 33434);
             if (port < 1 || port > 65535) port = proto == "tcp" ? 443 : 33434;
-            var alertCfg = GetObj(cfg, "alert");
+            var alertCfg = ResolveAlertConfig(GetObj(cfg, "alert"));
 
             Emit("status", new Dictionary<string, object> { { "status", "running" }, { "logPath", "" } });
             IPAddress target;
@@ -3180,7 +3265,7 @@ namespace AtkkPingHeroUI
             bool forever = GetBool(cfg, "forever", false);
             int rounds = forever ? int.MaxValue : GetInt(cfg, "count", 0);
             if (rounds <= 0 && !forever) rounds = int.MaxValue;
-            var alertCfg = GetObj(cfg, "alert");
+            var alertCfg = ResolveAlertConfig(GetObj(cfg, "alert"));
 
             int n = targets.Count;
             var sent = new int[n];
@@ -3801,7 +3886,7 @@ namespace AtkkPingHeroUI
             var stopOn = GetObj(cfg, "stopOn");
             var stopAfter = GetObj(cfg, "stopAfterSeconds");
             var logSettings = GetObj(cfg, "logSettings");
-            var alertCfg = GetObj(cfg, "alert");
+            var alertCfg = ResolveAlertConfig(GetObj(cfg, "alert"));
             string logMode = GetStr(logSettings, "mode", "small");
             bool recordTooLate = GetBool(logSettings, "recordTooLate", false);
             int overPct = GetInt(logSettings, "overAveragePct", 50);
@@ -4520,6 +4605,12 @@ namespace AtkkPingHeroUI
                 try { File.WriteAllText(outFile, sb.ToString(), new UTF8Encoding(true)); Console.WriteLine("已写入 " + outFile); }
                 catch (Exception ex) { Console.Error.WriteLine("写文件失败: " + ex.Message); return 74; }
             }
+            /* Phase 3 · CLI 退出前等在途告警发送（有界 5 秒，超时只记日志、不改退出码）。
+               现状：CLI 各模式都不触发 MaybeAlert（无 --alert 参数，RunHttp / RunMtr /
+               直跑 ICMP 都不带 alertCfg），所以这一步目前是空操作；一旦以后 CLI 接了
+               告警，这里保证发送先落袋、进程再退出，而不是被 Environment.Exit 截断。 */
+            if (!PingBridge.FlushAlertSends(5000))
+                Console.Error.WriteLine("警告：告警发送未在 5 秒内完成，进程仍将退出。");
             return (sent > 0 && okCount == 0) ? 2 : 0;
         }
 

@@ -2,16 +2,20 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Chip, Input, addToast } from '@heroui/react';
 import {
   Activity, AlertTriangle, CheckCircle2, Copy, Database, Download, FileText, FolderOpen,
-  Bell, Gauge, Globe, ListPlus, Network, Play, Radar, Route, Save, Server, ShieldCheck,
+  Bell, Camera, Gauge, Globe, ListPlus, Network, Play, Radar, Route, Save, Server, ShieldCheck,
   Square, Timer, Trash2, Upload, Wifi, WifiOff, XCircle,
 } from 'lucide-react';
 import { atkk } from './bridge';
 import { PaneGrip, useSideWidth, useSort, SortTh, sortList } from './pane';
 import { DiagnosisHint, diagnoseRoute } from './Diagnosis';
+import { addSnapshot } from './Sessions';
 import { TopologyGraph, topologySvg } from './Topology';
+import { SubnetHostCard, type HostIdentity } from './SubnetDetail';
+import { guessDeviceType } from './deviceIdentify';
+import { lookupVendor } from './oui';
 
 type Iface = { name: string; description: string; ip: string };
-type Line = { id: number; line: string; level: string; rtt?: number | null };
+type Line = { id: number; line: string; level: string; rtt?: number | null; certDays?: number | null; certIssuer?: string };
 type Stats = { sent: number; received: number; timeouts: number; errors: number; loss: number; min: number | null; max: number | null; avg: number | null };
 
 const EMPTY: Stats = { sent: 0, received: 0, timeouts: 0, errors: 0, loss: 0, min: null, max: null, avg: null };
@@ -104,7 +108,7 @@ function useProbe(mode?: string) {
     };
     const off = atkk.onEvent((ev) => {
       if (!mine(ev.mode)) return;
-      if (ev.type === 'line') setLines((p) => [...p.slice(-600), { id: ++idRef.current, line: ev.line, level: ev.level, rtt: ev.rtt }]);
+      if (ev.type === 'line') setLines((p) => [...p.slice(-600), { id: ++idRef.current, line: ev.line, level: ev.level, rtt: ev.rtt, certDays: typeof ev.certDays === 'number' ? ev.certDays : null, certIssuer: typeof ev.certIssuer === 'string' ? ev.certIssuer : '' }]);
       else if (ev.type === 'stats') setStats(ev.stats || EMPTY);
       else if (ev.type === 'status') setRunning(ev.status === 'running');
     });
@@ -187,7 +191,11 @@ function PortInput({ value, onChange, showPresets = true, placeholder = '1-65535
   );
 }
 
-export function TcpPanel({ ifaces }: { ifaces: Iface[] }) {
+/* 子网面板“查端口”跳转用的预填：App 在用户点选某主机时传入，含 nonce 以便
+   同一 IP 可重复触发。只在 prefill 变化时应用一次，不接管后续手工输入。 */
+export type TcpPrefill = { host: string; portFrom?: number; portTo?: number; nonce: number } | null;
+
+export function TcpPanel({ ifaces, prefill }: { ifaces: Iface[]; prefill?: TcpPrefill }) {
   const [host, setHost] = useState('127.0.0.1');
   const [portFrom, setPortFrom] = useState(80);
   const [portTo, setPortTo] = useState(80);
@@ -203,6 +211,15 @@ export function TcpPanel({ ifaces }: { ifaces: Iface[] }) {
   /* 只记「握手成功」的端口：port → 握手耗时。失败的端口不进入这张表，也就不会显示。 */
   const [opens, setOpens] = useState<Record<number, number | null>>({});
   const [view, setView] = useState<'ports' | 'log'>('ports');
+  /* 子网面板跳转预填：nonce 变化即应用一次（ host + 常用端口段 ）。 */
+  useEffect(() => {
+    if (!prefill) return;
+    setHost(prefill.host);
+    setPortFrom(prefill.portFrom ?? 80);
+    setPortTo(prefill.portTo ?? 443);
+    setOpens({});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [prefill?.nonce]);
   useEffect(() => {
     const off = atkk.onEvent((ev: any) => {
       if (!ev || !ev.type) return;
@@ -322,7 +339,9 @@ export function TcpPanel({ ifaces }: { ifaces: Iface[] }) {
 
 /* ======================= Subnet Ping (254 hosts grid) ======================= */
 type Cell = { ok: boolean; rtt: number | null; sent?: number; recv?: number; last?: number | null };
-export function SubnetPanel({ localIp }: { localIp: string }) {
+/* onCheckPorts 由 App 传入：点识别卡里的“查端口”时，停止网段扫描并跳转到
+   TCP 面板、预填该主机 IP。 */
+export function SubnetPanel({ localIp, onCheckPorts }: { localIp: string; onCheckPorts?: (ip: string) => void }) {
   const defaultBase = useMemo(() => { const p = localIp.split('.'); return p.length === 4 ? p.slice(0, 3).join('.') : '192.168.1'; }, [localIp]);
   const [base, setBase] = useState(defaultBase);
   const [timeout, setTimeout_] = useState(500);
@@ -336,6 +355,16 @@ export function SubnetPanel({ localIp }: { localIp: string }) {
   const [cells, setCells] = useState<Record<number, Cell>>({});
   const [lastRound, setLastRound] = useState('');
   const [rounds, setRounds] = useState(0);
+  /* ---- Phase 3 P2 设备识别（惰性 + 缓存，不进扫描循环） ----
+     宿主的网段事件只带 ip / ok / rtt：没有主机名、没有 MAC，所以识别信号
+     目前只有：网关地址（atkk.getGateway，一次性取）、本机 IP、末段地址。
+     主机名 / MAC / 开放端口字段已预留（null = 未提供），宿主一旦在事件里
+     附带即可直接参与推测，见 SubnetDetail 卡片内的说明与 CHANGES.md。
+     识别只在用户点中某格时算一次（纯本地函数，毫秒级，useMemo 缓存），
+     新一轮扫描开始即清空；扫描循环本身零新增开销。 */
+  const [gatewayIp, setGatewayIp] = useState('');
+  const [selected, setSelected] = useState<number | null>(null);
+  useEffect(() => { atkk.getGateway().then((g) => { if (g) setGatewayIp(g); }).catch(() => {}); }, []);
   const side = useSideWidth('subnet', 310);
   useEffect(() => { setBase(defaultBase); }, [defaultBase]);
   useEffect(() => {
@@ -364,6 +393,7 @@ export function SubnetPanel({ localIp }: { localIp: string }) {
     const b = cleanBase();
     if (b.split('.').length !== 3) { addToast({ title: '网段格式示例：192.168.1', color: 'warning', timeout: 2500 }); return; }
     setCells({}); setRounds(0); setLastRound('');
+    setSelected(null);
     const r = await atkk.start({
       mode: 'subnet', base: b, timeout, interval, count: roundsLimit,
       from: Math.min(fromHost, toHost), to: Math.max(fromHost, toHost), concurrency: conc,
@@ -379,6 +409,31 @@ export function SubnetPanel({ localIp }: { localIp: string }) {
   const offline = probed - online;
   const rtts = list.filter((c) => c.rtt !== null).map((c) => c.rtt as number);
   const avg = rtts.length ? (rtts.reduce((a, b) => a + b, 0) / rtts.length).toFixed(1) : '--';
+  /* 惰性识别：只在用户点中某格后才算（useMemo，依赖选中格与该格数据，
+     其余格子不算；纯本地函数，毫秒级）。宿主事件日后带上 hostname / mac
+     后，这里直接取用，无需改推测逻辑。 */
+  const selectedIdent: HostIdentity | null = useMemo(() => {
+    if (selected === null) return null;
+    const c = cells[selected];
+    if (!c) return null;
+    const ip = `${cleanBase()}.${selected}`;
+    const hostname: string | null = (c as any).hostname || null;
+    const mac: string | null = (c as any).mac || null;
+    const vendor = lookupVendor(mac);
+    return {
+      ip, octet: selected, ok: c.ok, rtt: c.rtt, sent: c.sent || 0, recv: c.recv || 0,
+      hostname, mac, vendor,
+      guess: guessDeviceType({
+        ip, octet: selected,
+        isGateway: !!gatewayIp && ip === gatewayIp,
+        isLocal: ip === localIp,
+        mac, vendor, hostname,
+        openPorts: null, /* TCP 面板扫出的端口目前不回流到这里，见 CHANGES.md */
+        rtt: c.rtt,
+      }),
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected, cells, gatewayIp, localIp]);
   return (
     <div className="flex h-[calc(100vh-48px)] min-h-0 gap-3 p-3">
       <aside className={`${cardCls} flex shrink-0 flex-col gap-3 p-4`} style={{ width: side.width }}>
@@ -405,7 +460,7 @@ export function SubnetPanel({ localIp }: { localIp: string }) {
           <div className="flex items-center gap-2"><i className="h-3 w-3 rounded-[4px] bg-emerald-500" /> 在线（显示延迟）</div>
           <div className="flex items-center gap-2"><i className="h-3 w-3 rounded-[4px] bg-rose-500" /> 无响应 / 超时</div>
           <div className="flex items-center gap-2"><i className="h-3 w-3 rounded-[4px] bg-slate-200" /> 待探测</div>
-          <div className="pt-1 text-[11px] text-slate-400">每格对应一个 IP 的最后一段（{lo}–{hi}），悬停可查看完整 IP、延迟与丢包率。{lastRound && <><br />最近完成：{lastRound}</>}</div>
+          <div className="pt-1 text-[11px] text-slate-400">每格对应一个 IP 的最后一段（{lo}–{hi}），悬停可查看完整 IP、延迟与丢包率；点在线主机可查看识别卡片（类型推测 / 主机名 / 厂商 / 查端口）。{lastRound && <><br />最近完成：{lastRound}</>}</div>
         </div>
       </aside>
       <PaneGrip onDown={side.onDown} onReset={side.reset} />
@@ -419,10 +474,14 @@ export function SubnetPanel({ localIp }: { localIp: string }) {
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(46px, 1fr))', gap: '5px' }}>
               {Array.from({ length: nodeCount }, (_, idx) => {
                 const n = lo + idx; const c = cells[n];
-                const tip = `${cleanBase()}.${n} · ` + (!c ? '待探测' : `${c.ok ? '在线' : '无响应'} · 最后延迟 ${c.last ?? '--'}ms · 成功 ${c.recv || 0}/${c.sent || 0}`);
+                const tip = `${cleanBase()}.${n} · ` + (!c ? '待探测' : `${c.ok ? '在线' : '无响应'} · 最后延迟 ${c.last ?? '--'}ms · 成功 ${c.recv || 0}/${c.sent || 0}`) + (c && c.ok ? ' · 点击查看识别' : '');
                 const style = !c ? 'border-slate-200 bg-slate-100/80 text-slate-400' : c.ok ? (c.rtt !== null && c.rtt < 10 ? 'border-emerald-500/50 bg-emerald-500 text-white' : c.rtt !== null && c.rtt < 50 ? 'border-emerald-400/50 bg-emerald-400 text-white' : 'border-amber-400/60 bg-amber-400 text-white') : 'border-rose-400/60 bg-rose-500 text-white';
+                const sel = selected === n ? 'ring-2 ring-blue-500 ring-offset-1' : '';
                 return (
-                  <div key={n} title={tip} className={`flex aspect-square min-h-[26px] flex-col items-center justify-center rounded-md border font-mono leading-none ${style}`}>
+                  <div key={n} title={tip} role={c && c.ok ? 'button' : undefined} tabIndex={c && c.ok ? 0 : undefined}
+                    onClick={() => { if (c && c.ok) setSelected(selected === n ? null : n); }}
+                    onKeyDown={(e) => { if ((e.key === 'Enter' || e.key === ' ') && c && c.ok) { e.preventDefault(); setSelected(selected === n ? null : n); } }}
+                    className={`flex aspect-square min-h-[26px] flex-col items-center justify-center rounded-md border font-mono leading-none ${style} ${sel} ${c && c.ok ? 'cursor-pointer' : ''}`}>
                     <span className="text-[11.5px] font-bold">{n}</span>
                     {c && c.ok && c.rtt !== null && <span className="mt-0.5 text-[9px] opacity-90">{c.rtt}ms</span>}
                     {c && !c.ok && <span className="mt-0.5 text-[9px] opacity-90">×</span>}
@@ -432,20 +491,28 @@ export function SubnetPanel({ localIp }: { localIp: string }) {
             </div>
           </div>
         </div>
+        {selectedIdent && (
+          <SubnetHostCard host={selectedIdent} onCheckPorts={onCheckPorts} onClose={() => setSelected(null)} />
+        )}
       </main>
     </div>
   );
 }
 
 /* ======================= SSL 证书到期提醒 ======================= */
-/* 证书剩余天数没有结构化字段，只存在于宿主下发的探测结果行文本里：
-   " | 证书 <颁发者> · 剩余 N 天" / " | 证书 <颁发者> · 已过期 N 天"
-   （host/Program.cs 的 TLS 回调拼出 certText 后缀）。前端从最新一行里用
-   正则解析，不改宿主。分级与 Phase 1 的延迟分级同色系：>30 天正常 emerald /
-   8–30 天提醒 amber / 2–7 天紧急 orange / ≤1 天与已过期严重 rose。 */
+/* Phase 3 · 证书剩余天数优先读宿主下发的结构化字段（line 事件的 certDays /
+   certIssuer，host/Program.cs 的 TLS 回调在 certText 之外另算一份）；
+   旧宿主 / 旧日志行没有这两个字段时，才回退到从结果行文本正则解析：
+   " | 证书 <颁发者> · 剩余 N 天" / " | 证书 <颁发者> · 已过期 N 天"。
+   分级与 Phase 1 的延迟分级同色系：>30 天正常 emerald /
+   8–30 天提醒 amber / 2–7 天紧急 orange / ≤1 天与已过期严重 rose。
+   跨阈值提醒：监控中剩余天数首次跌破 30 / 7 / 1 天时各弹一次 toast
+   （同一目标同一阈值只弹一次，换目标或重启探测后重新记）。 */
 type CertTier = 'ok' | 'warn' | 'urgent' | 'critical' | 'expired';
 type CertInfo = { days: number; issuer: string };
-function parseCertDays(line: string): CertInfo | null {
+/* 正则 fallback：只在旧宿主 / 旧日志行没有 certDays 结构化字段时用。
+   导出供冒烟测试直接验证（UI 里仍优先读结构化字段）。 */
+export function parseCertDays(line: string): CertInfo | null {
   const m = line.match(/证书\s+(.+?)\s*·\s*(剩余\s*(-?\d+)\s*天|已过期\s*(\d+)\s*天)/);
   if (!m) return null;
   const days = m[3] !== undefined ? Number(m[3]) : -Number(m[4]);
@@ -495,14 +562,35 @@ export function HttpPanel({ ifaces }: { ifaces: Iface[] }) {
   const [sourceIp, setSourceIp] = useState('');
   const [ignoreCert, setIgnoreCert] = useState(false);
   const { lines, setLines, stats, running, start, stop } = useProbe();
-  /* 证书到期提醒：取最新一行的证书剩余天数（从结果行文本解析，见上） */
+  /* 证书到期提醒：取最新一行的证书剩余天数——优先结构化字段，正则只作 fallback */
   const cert = useMemo(() => {
     for (let k = lines.length - 1; k >= 0; k--) {
-      const p = parseCertDays(lines[k].line);
+      const l = lines[k];
+      if (typeof l.certDays === 'number') return { days: l.certDays, issuer: l.certIssuer || '' };
+      const p = parseCertDays(l.line);
       if (p) return p;
     }
     return null;
   }, [lines]);
+  /* 跨阈值弹窗：剩余天数首次跌破 30 / 7 / 1 天时各弹一次（每目标每阈值一次） */
+  const certFiredRef = useRef<Set<string>>(new Set());
+  const certTargetRef = useRef('');
+  useEffect(() => {
+    if (!cert || protocol !== 'https' || !running) return;
+    const target = `${host.trim()}:${port}`;
+    if (certTargetRef.current !== target) { certTargetRef.current = target; certFiredRef.current.clear(); }
+    for (const th of [30, 7, 1]) {
+      if (cert.days > th) continue;
+      const key = `${target}:${th}`;
+      if (certFiredRef.current.has(key)) continue;
+      certFiredRef.current.add(key);
+      addToast({
+        title: `证书到期提醒（${th} 天阈值）`,
+        description: `${host.trim()}：${certReminder(cert)}`,
+        color: th <= 1 ? 'danger' : 'warning', timeout: 9000,
+      });
+    }
+  }, [cert, host, port, protocol, running]);
   const certTierNow = cert ? certTier(cert.days) : null;
   const side = useSideWidth('http', 350);
   const switchProto = (p: 'http' | 'https') => { setProtocol(p); if (p === 'https' && port === 80) setPort(443); if (p === 'http' && port === 443) setPort(80); };
@@ -532,7 +620,27 @@ export function HttpPanel({ ifaces }: { ifaces: Iface[] }) {
       </aside>
       <PaneGrip onDown={side.onDown} onReset={side.reset} />
       <main className="flex min-w-0 flex-1 flex-col gap-3">
-        <div className={`${cardCls} p-3`}><div className="mb-2 section-caption"><Activity size={13} /> HTTP 探测统计</div><StatGrid stats={stats} labels={{ sent: '探测请求', avg: '平均总耗时' }} /></div>
+        <div className={`${cardCls} p-3`}>
+          <div className="mb-2 flex items-center justify-between">
+            <div className="section-caption"><Activity size={13} /> HTTP 探测统计</div>
+            <button type="button" disabled={!stats.sent}
+              className="rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-600 hover:border-blue-300 hover:text-blue-600 disabled:opacity-40"
+              onClick={() => {
+                /* Phase 3 · HTTP 快照：Stats 只有 min/max/avg，无 P95（记 null，见 note） */
+                addSnapshot({
+                  id: `s${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+                  savedAt: new Date().toISOString(), target: `${protocol}://${host}:${port}${path}`, mode: 'http',
+                  min: stats.min, avg: stats.avg, p95: null, loss: stats.loss, sent: stats.sent, received: stats.received,
+                  extra: [{ k: '协议', v: protocol.toUpperCase() }, { k: '目标', v: host }],
+                  note: 'HTTP 无 P95（Stats 只有 min/max/avg）',
+                });
+                addToast({ title: '快照已保存', description: `${host} · 丢包 ${stats.loss.toFixed(1)}% · 平均 ${stats.avg !== null ? stats.avg.toFixed(1) : '--'}ms`, color: 'success', timeout: 2200 });
+              }}>
+              保存快照
+            </button>
+          </div>
+          <StatGrid stats={stats} labels={{ sent: '探测请求', avg: '平均总耗时' }} />
+        </div>
         {protocol === 'https' && cert && certTierNow && (
           <div className={`flex items-center gap-2 rounded-xl border px-3 py-2 text-[12px] leading-relaxed ${CERT_TIER_CLS[certTierNow]}`}
             title="证书到期提醒阈值：30 天 / 7 天 / 1 天；分级与延迟分级同色（正常 emerald / 提醒 amber / 紧急 orange / 严重 rose）">
@@ -715,6 +823,24 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
     atkk.saveSession({ mode: 'mtr', host, target, maxHops, timeout, interval, probesPerHop: probes, cycle, hops: list })
       .then((r) => addToast({ title: r.ok ? '会话已保存' : r.canceled ? '已取消' : '保存失败', description: r.ok ? r.path : r.error, color: r.ok ? 'success' : 'danger', timeout: 2800 }));
   };
+  /* Phase 3 · MTR 快照：以到达跳（未到达则取最远有数据的一跳）的累计指标为准；
+     逐跳只有 last/avg/best/worst，无 P95（记 null，见 note）；跳数/轮次放 extra。 */
+  const doSaveSnapshot = () => {
+    const hop = reached || (list.length ? list[list.length - 1] : null);
+    if (!hop || !hop.sent) { addToast({ title: '暂无可保存的快照', description: '等追踪跑出数据后再保存', color: 'warning', timeout: 2200 }); return; }
+    addSnapshot({
+      id: `s${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+      savedAt: new Date().toISOString(), target: target || host, mode: 'mtr',
+      min: hop.best, avg: hop.avg, p95: null, loss: hop.loss, sent: hop.sent, received: hop.recv,
+      extra: [
+        { k: '跳数', v: String(list.length), num: list.length },
+        { k: '轮次', v: String(cycle), num: cycle },
+        { k: '到达跳', v: reached ? String(reached.hop) : '未到达', num: reached ? reached.hop : null },
+      ],
+      note: 'MTR 无 P95（逐跳只有 last/avg/best/worst）；min 取到达跳 best',
+    });
+    addToast({ title: '快照已保存', description: `${target || host} · 到达跳丢包 ${hop.loss.toFixed(1)}% · 平均 ${hop.avg !== null ? hop.avg.toFixed(1) : '--'}ms`, color: 'success', timeout: 2200 });
+  };
 
   return (
     <div className="flex h-[calc(100vh-48px)] min-h-0 gap-3 p-3">
@@ -801,6 +927,7 @@ export function MtrPanel({ onLookupIp }: { onLookupIp?: (ip: string) => void } =
               <Button size="sm" variant="flat" isDisabled={!list.length} className="h-7 min-w-0 rounded-md border border-slate-200 bg-white px-2 text-[11px] text-slate-600" onPress={doExportTxt}><FileText size={11} /> TXT</Button>
               <Button size="sm" variant="flat" isDisabled={!list.length} className="h-7 min-w-0 rounded-md border border-slate-200 bg-white px-2 text-[11px] text-slate-600" onPress={doExportHtml}><Download size={11} /> HTML</Button>
               <Button size="sm" variant="flat" isDisabled={!list.length} className="h-7 min-w-0 rounded-md border border-slate-200 bg-white px-2 text-[11px] text-slate-600" onPress={doSaveSession}><Save size={11} /> 会话</Button>
+              <Button size="sm" variant="flat" isDisabled={!list.length} className="h-7 min-w-0 rounded-md border border-slate-200 bg-white px-2 text-[11px] text-slate-600" onPress={doSaveSnapshot}><Camera size={11} /> 快照</Button>
             </div>
           </div>
           {errorMsg && <div className="mb-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-[12px] leading-relaxed text-rose-700"><b>追踪失败：</b>{errorMsg}</div>}
@@ -938,6 +1065,27 @@ export function BatchPanel() {
     if (r && !r.ok) addToast({ title: '无法开始', description: r.error, color: 'danger', timeout: 4000 });
   };
   const stop = async () => { await atkk.stop(); };
+  /* Phase 3 · 批量快照：汇总已有结果的主机（min 取各主机最小，avg/loss 取均值）；
+     每主机只有 min/max/avg/loss，无 P95（记 null，见 note）。 */
+  const saveSnapshot = () => {
+    const done = targets.filter((t) => (rows[t.id]?.sent || 0) > 0);
+    if (!done.length) { addToast({ title: '暂无可保存的快照', description: '等批量探测跑出数据后再保存', color: 'warning', timeout: 2200 }); return; }
+    const avgs = done.map((t) => rows[t.id].avg).filter((v): v is number => typeof v === 'number');
+    const mins = done.map((t) => rows[t.id].min).filter((v): v is number => typeof v === 'number' && v !== null);
+    const sent = done.reduce((a, t) => a + (rows[t.id].sent || 0), 0);
+    const recv = done.reduce((a, t) => a + (rows[t.id].received || 0), 0);
+    const loss = done.reduce((a, t) => a + (rows[t.id].loss || 0), 0) / done.length;
+    addSnapshot({
+      id: `s${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+      savedAt: new Date().toISOString(), target: `${done.length} 台主机（批量）`, mode: 'batch',
+      min: mins.length ? Math.min(...mins) : null,
+      avg: avgs.length ? avgs.reduce((a, b) => a + b, 0) / avgs.length : null,
+      p95: null, loss, sent, received: recv,
+      extra: [{ k: '主机数', v: String(done.length), num: done.length }],
+      note: '批量无 P95（每主机只有 min/max/avg/loss）；avg/loss 为各主机均值',
+    });
+    addToast({ title: '快照已保存', description: `${done.length} 台主机 · 平均丢包 ${loss.toFixed(1)}%`, color: 'success', timeout: 2200 });
+  };
   const templateDownload = () => { const blob = new Blob(['host,note,group\r\nexample.com,官网,DNS\r\n223.5.5.5,阿里DNS,公共DNS\r\n192.168.1.1,网关,内网\r\n'], { type: 'text/csv;charset=utf-8' }); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'atkkping-hosts-template.csv'; a.click(); URL.revokeObjectURL(a.href); };
   return (
     <div className="flex h-[calc(100vh-48px)] min-h-0 gap-3 p-3">
@@ -975,6 +1123,7 @@ export function BatchPanel() {
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <div className="section-caption"><Activity size={13} /> 多目标监控 <span className="font-normal text-slate-400">({visible.length} / {targets.length})</span></div>
             <div className="flex flex-wrap items-center gap-1">
+              <button onClick={saveSnapshot} disabled={!targets.some((t) => (rows[t.id]?.sent || 0) > 0)} className="rounded-md border border-slate-200 bg-white px-2 py-[2px] text-[11px] text-slate-600 hover:border-blue-300 hover:text-blue-600 disabled:opacity-40"><Camera size={11} className="mr-1 inline" />保存快照</button>
               <button onClick={() => { const head = 'host,note,group,status,sent,received,loss%,min_ms,max_ms,avg_ms,last_ms\r\n'; const body = targets.map((t) => { const r = rows[t.id] || {}; return [t.host, t.note, t.group || '默认分组', r.sent ? (r.ok ? '正常' : '异常') : '待探测', r.sent ?? 0, r.received ?? 0, r.loss ?? 0, r.min ?? '', r.max ?? '', r.avg ?? '', r.last ?? ''].map((x) => `"${String(x).replace(/"/g, '""')}"`).join(','); }).join('\r\n'); const blob = new Blob(['\uFEFF' + head + body], { type: 'text/csv;charset=utf-8' }); const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = 'AtkkPing-batch-result.csv'; a.click(); URL.revokeObjectURL(a.href); }} className="rounded-md border border-emerald-200 bg-emerald-50 px-2 py-[2px] text-[11px] text-emerald-600 hover:bg-emerald-100"><Download size={11} className="mr-1 inline" />导出结果</button>
               {groups.map((g) => <button key={g} onClick={() => setGroupFilter(g)} className={`rounded-full border px-2.5 py-[2px] text-[11px] transition ${groupFilter === g ? 'border-blue-300 bg-blue-50 text-blue-600' : 'border-slate-200 bg-white text-slate-500 hover:text-slate-700'}`}>{g}</button>)}
             </div>
