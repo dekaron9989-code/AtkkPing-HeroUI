@@ -207,6 +207,13 @@ namespace AtkkPingHeroUI
         private readonly object geoLock = new object();
         private DateTime lastAlertAt = DateTime.MinValue;
 
+        /* 告警自动导出用的最近日志行环形缓冲：Emit("line") 经过这里时顺手记一笔，
+           告警触发后取最后 N 行写文件。容量 1000 行，只存文本 + 时间，不含任何
+           webhook 地址 / token（日志行本身也不含）。 */
+        private readonly List<KeyValuePair<DateTime, string>> recentLogLines = new List<KeyValuePair<DateTime, string>>();
+        private readonly object recentLogLock = new object();
+        private const int RecentLogCap = 1000;
+
         public PingBridge(MainForm form)
         {
             NetBootstrap.EnableModernTls();
@@ -371,6 +378,36 @@ namespace AtkkPingHeroUI
 
         private readonly Dictionary<string, int> alertStreak = new Dictionary<string, int>();
 
+        /* Phase 3 · 在途告警发送：SendAlertChannels 是 fire-and-forget，GUI 进程常驻所以
+           不用等；CLI 模式进程跑完就退出，必须在返回退出码前等未完成的发送（有界超时）。
+           见 FlushAlertSends / RunCli。 */
+        private static readonly List<System.Threading.Tasks.Task> alertSendTasks = new List<System.Threading.Tasks.Task>();
+        private static readonly object alertSendLock = new object();
+
+        /* Phase 3 · MTR / 多目标面板只传 {enabled, lossPct, rttMs} 这样的小 alert 对象，
+           通道配置（webhook / dingtalk / wecom / telegram / secret / cooldownSec /
+           exportLines）都在全局 settings.json 的 alert 里。这里以全局 alert 为底，
+           面板的小对象覆盖同名字段（阈值以面板为准），再交给 MaybeAlert ——
+           于是 MTR / 多目标告警走同一套全局通道配置，不再是“最小告警对象”。
+           settings.json 读不到 / 没有 alert 时就只用面板对象（老行为）。 */
+        private Dictionary<string, object> ResolveAlertConfig(Dictionary<string, object> panelAlert)
+        {
+            var merged = new Dictionary<string, object>();
+            try
+            {
+                var saved = ReadSettingsFile();
+                object g;
+                if (saved != null && saved.TryGetValue("alert", out g))
+                {
+                    var gd = g as Dictionary<string, object>;
+                    if (gd != null) foreach (var kv in gd) merged[kv.Key] = kv.Value;
+                }
+            }
+            catch { }
+            if (panelAlert != null) foreach (var kv in panelAlert) merged[kv.Key] = kv.Value;
+            return merged;
+        }
+
         private void MaybeAlert(Dictionary<string, object> alertCfg, string mode, string host, double lossPct, double avgMs, int sent)
         {
             if (alertCfg == null || alertCfg.Count == 0 || !GetBool(alertCfg, "enabled", false)) return;
@@ -407,28 +444,48 @@ namespace AtkkPingHeroUI
             if (rttHit) parts.Add("平均延迟 " + avgMs.ToString("F0") + "ms（阈值 " + rttLimit.ToString("F0") + "ms）");
             string msg = string.Join("，", parts.ToArray());
 
+            /* 告警自动导出：这里已过连续命中 + 冷却两道关，只在真正发告警时导出一次，
+               不会因频繁触发而刷文件。exportLines <= 0 时关闭导出。 */
+            string logFile = ExportAlertLogSlice(alertCfg, title, msg, host);
+
             Emit("alert", new Dictionary<string, object>
             {
                 { "title", title }, { "message", msg }, { "mode", mode }, { "host", host },
-                { "loss", Math.Round(lossPct, 1) }, { "avg", Math.Round(avgMs, 1) }, { "time", Ts(DateTime.Now) }
+                { "loss", Math.Round(lossPct, 1) }, { "avg", Math.Round(avgMs, 1) }, { "time", Ts(DateTime.Now) },
+                { "logFile", logFile }
             });
             if (form != null) form.NotifyAlert(title, msg);
 
-            string hook = GetStr(alertCfg, "webhook", "").Trim();
-            if (hook.Length > 8)
-            {
-                string payload = json.Serialize(new Dictionary<string, object>
-                {
-                    { "title", title }, { "message", msg }, { "mode", mode }, { "host", host },
-                    { "loss", Math.Round(lossPct, 1) }, { "avg", Math.Round(avgMs, 1) },
-                    { "time", DateTime.Now.ToString("s") }
-                });
-                System.Threading.Tasks.Task.Factory.StartNew(delegate { PostJson(hook, payload); });
-            }
+            /* 通用 webhook（原有行为）+ 所选通道（钉钉 / 企业微信 / Telegram），
+               均在后台线程发，不阻塞探测循环；失败只记 host.log（地址已脱敏）。 */
+            SendAlertChannels(alertCfg, title, msg, mode, host, lossPct, avgMs, logFile);
         }
 
         private static void PostJson(string url, string payload)
         {
+            string ignored;
+            PostJsonOk(url, payload, out ignored);
+        }
+
+        /* 告警通道的 URL / token 绝不能进日志：URL 只留 scheme://host，
+           token 只留前 4 个字符，其余打码。 */
+        private static string MaskSecret(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            try
+            {
+                Uri u;
+                if (Uri.TryCreate(s, UriKind.Absolute, out u) && (u.Scheme == "http" || u.Scheme == "https"))
+                    return u.Scheme + "://" + u.Host + "/***";
+            }
+            catch { }
+            return s.Length <= 4 ? "***" : s.Substring(0, 4) + "***";
+        }
+
+        /* 返回 true = 收到 2xx；false 时 error 为不含 URL 的错误摘要，供测试发送回显。 */
+        private static bool PostJsonOk(string url, string payload, out string error)
+        {
+            error = null;
             try
             {
                 var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create(url);
@@ -438,9 +495,215 @@ namespace AtkkPingHeroUI
                 byte[] bytes = Encoding.UTF8.GetBytes(payload);
                 req.ContentLength = bytes.Length;
                 using (var s = req.GetRequestStream()) s.Write(bytes, 0, bytes.Length);
-                using (var resp = (System.Net.HttpWebResponse)req.GetResponse()) { }
+                using (var resp = (System.Net.HttpWebResponse)req.GetResponse())
+                {
+                    int code = (int)resp.StatusCode;
+                    if (code < 200 || code >= 300) { error = "HTTP " + code; return false; }
+                }
+                return true;
             }
-            catch { }
+            catch (System.Net.WebException wex)
+            {
+                var hresp = wex.Response as System.Net.HttpWebResponse;
+                if (hresp != null)
+                {
+                    try { hresp.Close(); } catch { }
+                    error = "HTTP " + (int)hresp.StatusCode;
+                }
+                else if (wex.Status == System.Net.WebExceptionStatus.Timeout) error = "连接超时（6s）";
+                else error = wex.Message;
+                return false;
+            }
+            catch (Exception ex)
+            {
+                error = ex.Message;
+                return false;
+            }
+        }
+
+        /* ---------------- 告警通道：通用 Webhook / 钉钉 / 企业微信 / Telegram ----------------
+           配置全部落在 Config.alert（settings.json），不硬编码、不打日志原文。
+           - generic:  原有行为，POST JSON {title,message,mode,host,loss,avg,time[,logFile]} 到 alert.webhook。
+           - dingtalk: POST markdown 到 alert.dingtalkUrl（钉钉自定义机器人 webhook）。
+           - wecom:    POST markdown 到 alert.wecomUrl（企业微信群机器人 webhook）。
+           - telegram: POST 到 https://api.telegram.org/bot<token>/sendMessage，
+                       用 alert.telegramBotToken + alert.telegramChatId（不是单个 URL，
+                       因为 Bot API 的地址里就含 token，且收件方 chat_id 必须单独给）。
+           发送规则：alert.webhook 配了就总发（保持老行为）；dingtalk/wecom/telegram
+           三者只发 alert.channel 选中的那一个，三个地址可以都存着，随时切换。
+           注意：钉钉机器人若开启了“关键词”安全设置，消息正文必须含关键词
+           （默认标题含“告警”二字）。加签（secret，Phase 3）：alert.dingtalkSecret
+           配了就在宿主内算 HMAC-SHA256 签名拼到 URL 上（见 TryBuildChannelRequest），
+           secret 只存 settings.json、不进前端 JS、不打日志；没配 secret 时不加签，
+           需把机器人安全设置改成“关键词 / IP 白名单”才能收到。
+           UNTESTED：以下四个通道均未用真实 webhook 实测（无可用地址，不伪造发送），
+           仅按各平台公开文档的 payload 格式实现；拿到真实地址后用前端“测试发送”验证。 */
+        private void SendAlertChannels(Dictionary<string, object> alertCfg, string title, string msg, string mode, string host, double lossPct, double avgMs, string logFile)
+        {
+            string channel = GetStr(alertCfg, "channel", "generic").Trim().ToLowerInvariant();
+            string[] targets = channel == "generic"
+                ? new string[] { "generic" }
+                : new string[] { "generic", channel };
+            foreach (string ch in targets)
+            {
+                string url, body, buildError;
+                if (!TryBuildChannelRequest(ch, alertCfg, title, msg, mode, host, lossPct, avgMs, logFile, false, out url, out body, out buildError)) continue;
+                string u = url, b = body, c = ch;
+                var sendTask = System.Threading.Tasks.Task.Factory.StartNew(delegate
+                {
+                    string err;
+                    if (!PostJsonOk(u, b, out err)) Note("AlertWebhook", c + " " + MaskSecret(u) + " -> " + err);
+                });
+                lock (alertSendLock) alertSendTasks.Add(sendTask);
+            }
+        }
+
+        /* 钉钉加签：HMAC-SHA256(secret, timestamp + "\n" + secret)，Base64 编码。
+           失败返回 null（调用方当作发送失败，不静默降级为不加签）。 */
+        private static string DingTalkSign(string secret, long timestamp)
+        {
+            try
+            {
+                using (var hmac = new System.Security.Cryptography.HMACSHA256(Encoding.UTF8.GetBytes(secret)))
+                {
+                    byte[] hash = hmac.ComputeHash(Encoding.UTF8.GetBytes(
+                        timestamp.ToString(CultureInfo.InvariantCulture) + "\n" + secret));
+                    return Convert.ToBase64String(hash);
+                }
+            }
+            catch { return null; }
+        }
+
+        /* 按通道拼出 (url, body)。mode == "test" 时不带丢包/延迟明细，只发测试文案。
+           返回 false = 该通道没配地址 / token（buildError 说明缺什么），调用方直接跳过。 */
+        private bool TryBuildChannelRequest(string channel, Dictionary<string, object> alertCfg, string title, string msg, string mode, string host, double lossPct, double avgMs, string logFile, bool test, out string url, out string body, out string error)
+        {
+            url = ""; body = ""; error = null;
+            string timeText = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+            string detail = msg;
+            if (!test)
+            {
+                detail += "\n模式：" + mode + "　目标：" + host
+                    + "\n丢包：" + lossPct.ToString("F1") + "%　平均延迟：" + avgMs.ToString("F0") + " ms"
+                    + "\n时间：" + timeText;
+                if (!string.IsNullOrEmpty(logFile)) detail += "\n日志切片：" + logFile;
+            }
+            else detail += "\n时间：" + timeText;
+
+            if (channel == "generic")
+            {
+                string hook = GetStr(alertCfg, "webhook", "").Trim();
+                if (hook.Length <= 8) { error = "未配置通用 Webhook 地址"; return false; }
+                var payload = new Dictionary<string, object>
+                {
+                    { "title", title }, { "message", msg }, { "mode", mode }, { "host", host },
+                    { "loss", Math.Round(lossPct, 1) }, { "avg", Math.Round(avgMs, 1) },
+                    { "time", DateTime.Now.ToString("s") }
+                };
+                if (!string.IsNullOrEmpty(logFile)) payload["logFile"] = logFile;
+                url = hook;
+                body = json.Serialize(payload);
+                return true;
+            }
+            if (channel == "dingtalk")
+            {
+                string hook = GetStr(alertCfg, "dingtalkUrl", "").Trim();
+                if (hook.Length <= 8) { error = "未配置钉钉机器人 Webhook 地址"; return false; }
+                /* Phase 3 · 钉钉加签：secret（alert.dingtalkSecret）只存 settings.json，
+                   签名在宿主内算，不进前端 JS、不打日志。timestamp 取当前毫秒，
+                   sign = Base64(HMAC-SHA256(secret, timestamp + "\n" + secret)) 再 URL 编码。
+                   没配 secret 时不加签（机器人需用关键词 / IP 白名单）。 */
+                string secret = GetStr(alertCfg, "dingtalkSecret", "").Trim();
+                if (secret.Length > 0)
+                {
+                    long ts = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalMilliseconds;
+                    string sign = DingTalkSign(secret, ts);
+                    if (sign == null) { error = "钉钉加签计算失败"; return false; }
+                    hook += (hook.IndexOf('?') >= 0 ? "&" : "?") + "timestamp=" + ts.ToString(CultureInfo.InvariantCulture) + "&sign=" + Uri.EscapeDataString(sign);
+                }
+                string text = "### " + title + "\n\n" + detail.Replace("\n", "\n\n");
+                url = hook;
+                body = json.Serialize(new Dictionary<string, object>
+                {
+                    { "msgtype", "markdown" },
+                    { "markdown", new Dictionary<string, object> { { "title", title }, { "text", text } } }
+                });
+                return true;
+            }
+            if (channel == "wecom")
+            {
+                string hook = GetStr(alertCfg, "wecomUrl", "").Trim();
+                if (hook.Length <= 8) { error = "未配置企业微信机器人 Webhook 地址"; return false; }
+                string content = "**" + title + "**\n> " + detail.Replace("\n", "\n> ");
+                url = hook;
+                body = json.Serialize(new Dictionary<string, object>
+                {
+                    { "msgtype", "markdown" },
+                    { "markdown", new Dictionary<string, object> { { "content", content } } }
+                });
+                return true;
+            }
+            if (channel == "telegram")
+            {
+                string token = GetStr(alertCfg, "telegramBotToken", "").Trim();
+                string chatId = GetStr(alertCfg, "telegramChatId", "").Trim();
+                if (token.Length <= 8) { error = "未配置 Telegram Bot Token"; return false; }
+                if (chatId.Length == 0) { error = "未配置 Telegram chat_id"; return false; }
+                url = "https://api.telegram.org/bot" + token + "/sendMessage";
+                body = json.Serialize(new Dictionary<string, object>
+                {
+                    { "chat_id", chatId }, { "text", title + "\n" + detail }
+                });
+                return true;
+            }
+            error = "未知通道：" + channel;
+            return false;
+        }
+
+        /* Phase 3 · 等待在途告警发送完成（最多 timeoutMs 毫秒），供 CLI 退出前调用。
+           GUI 不需要：进程常驻，发送在后台完成。返回 false = 超时后仍有发送未完成
+           （调用方只记日志，不改变退出码：告警发送失败不该反噬探测结果）。 */
+        internal static bool FlushAlertSends(int timeoutMs)
+        {
+            System.Threading.Tasks.Task[] pending;
+            lock (alertSendLock)
+            {
+                pending = alertSendTasks.Where(t => !t.IsCompleted).ToArray();
+                alertSendTasks.Clear();
+            }
+            if (pending.Length == 0) return true;
+            try { return System.Threading.Tasks.Task.WaitAll(pending, Math.Max(0, timeoutMs)); }
+            catch { return false; }
+        }
+
+        /* 告警自动导出：取最近日志行（默认 50 行，alert.exportLines，0 = 关闭）写到
+           %LOCALAPPDATA%\AtkkPingHeroUI\logs\alert-*.log，返回完整路径（失败返回 ""）。
+           只在 MaybeAlert 冷却放行后调用，不会因频繁触发而刷文件。 */
+        private string ExportAlertLogSlice(Dictionary<string, object> alertCfg, string title, string msg, string host)
+        {
+            try
+            {
+                int lines = GetInt(alertCfg, "exportLines", 50);
+                if (lines <= 0) return "";
+                List<KeyValuePair<DateTime, string>> snap;
+                lock (recentLogLock) snap = new List<KeyValuePair<DateTime, string>>(recentLogLines);
+                if (snap.Count == 0) return "";
+                if (snap.Count > lines) snap = snap.GetRange(snap.Count - lines, lines);
+                string file = Path.Combine(LogDir(), "alert-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture) + "-" + SafeName(host) + ".log");
+                var sb = new StringBuilder();
+                sb.AppendLine(title);
+                sb.AppendLine(msg);
+                sb.AppendLine("时间：" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                sb.AppendLine("---- 最近 " + snap.Count + " 行日志 ----");
+                foreach (var kv in snap) sb.AppendLine(kv.Key.ToString("HH:mm:ss.fff") + " " + kv.Value);
+                File.WriteAllText(file, sb.ToString(), new UTF8Encoding(false));
+                return file;
+            }
+            catch (Exception ex)
+            {
+                Note("AlertExport", ex);
+                return "";
+            }
         }
 
         /* ---------------- IP 归属地查询（多源回退） ----------------
@@ -1383,8 +1646,45 @@ namespace AtkkPingHeroUI
 
         public void TestAlert()
         {
-            MaybeAlert(new Dictionary<string, object> { { "enabled", true }, { "lossPct", 1 }, { "rttMs", 1 }, { "cooldownSec", 10 } },
+            /* Phase 3：测试通知也走全局通道配置（否则 MTR / 多目标面板的“发送测试通知”
+               只有提示音和 toast，永远发不到钉钉 / 企业微信 / Telegram）。 */
+            MaybeAlert(ResolveAlertConfig(new Dictionary<string, object> { { "enabled", true }, { "lossPct", 1 }, { "rttMs", 1 }, { "cooldownSec", 10 } }),
                 "test", "告警测试", 100, 999, 10);
+        }
+
+        /* 供前端“测试发送”：按通道同步发一条测试消息，结果走 alertTest 事件回执。
+           不经过 MaybeAlert（不触发提示音 / 托盘 / 冷却 / 日志导出），也不写地址原文进日志。
+           configJson 是前端传来的 Config.alert 对象；channel 不在其中时以传入的 channel 为准。 */
+        public void TestAlertChannelAsync(string channel, string configJson, string requestId)
+        {
+            string rid = requestId ?? "";
+            string ch = (channel ?? "").Trim().ToLowerInvariant();
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                string error = null;
+                bool ok = false;
+                try
+                {
+                    Dictionary<string, object> alertCfg;
+                    try { alertCfg = json.Deserialize<Dictionary<string, object>>(configJson ?? "{}") ?? new Dictionary<string, object>(); }
+                    catch { alertCfg = new Dictionary<string, object>(); }
+                    string url, body, buildError;
+                    if (!TryBuildChannelRequest(ch, alertCfg, "AtkkPing 告警测试", "这是一条告警通道测试消息，通道配置正常。", "test", "告警测试", 0, 0, "", true, out url, out body, out buildError))
+                    {
+                        error = buildError;
+                    }
+                    else
+                    {
+                        ok = PostJsonOk(url, body, out error);
+                        if (!ok) Note("AlertTest", ch + " " + MaskSecret(url) + " -> " + error);
+                    }
+                }
+                catch (Exception ex) { error = ex.Message; }
+                Emit("alertTest", new Dictionary<string, object>
+                {
+                    { "requestId", rid }, { "ok", ok }, { "error", ok ? "" : (error ?? "发送失败") }
+                });
+            });
         }
 
         public void OpenLogFolder()
@@ -1693,6 +1993,20 @@ namespace AtkkPingHeroUI
 
         private void Emit(string type, object payload)
         {
+            /* 告警日志切片的环形缓冲：放最前面，CLI 模式（form == null）同样记录。 */
+            if (type == "line")
+            {
+                var d0 = payload as Dictionary<string, object>;
+                object ln0;
+                if (d0 != null && d0.TryGetValue("line", out ln0) && ln0 != null)
+                {
+                    lock (recentLogLock)
+                    {
+                        recentLogLines.Add(new KeyValuePair<DateTime, string>(DateTime.Now, Convert.ToString(ln0)));
+                        if (recentLogLines.Count > RecentLogCap) recentLogLines.RemoveRange(0, recentLogLines.Count - RecentLogCap);
+                    }
+                }
+            }
             if (form == null || form.IsDisposed)
             {
                 if (CliEcho && type == "line")
@@ -2299,6 +2613,10 @@ namespace AtkkPingHeroUI
             /* 证书与会话信息：不管是否放行证书错误，都把协商协议、颁发者、到期天数带到结果行，
                巡检时能直接看出“证书 3 天后过期”这类隐患。 */
             string tlsProto = "", certText = "", certPolicy = "", tlsErr = "";
+            /* Phase 3 · 结构化证书字段：前端优先读 certDays / certIssuer，行文本里的
+               certText 只作展示与旧宿主兼容（前端正则解析是 fallback）。 */
+            int? certDaysLeft = null;
+            string certIssuer = "";
                     if (sock == null)
                     {
                         bool connTimeout = kind == "timeout";
@@ -2329,6 +2647,8 @@ namespace AtkkPingHeroUI
                                         if (c2 != null)
                                         {
                                             int left = (int)Math.Floor((c2.NotAfter.ToUniversalTime() - DateTime.UtcNow).TotalDays);
+                                            certDaysLeft = left;
+                                            certIssuer = CertIssuerName(c2.Issuer);
                                             certText = left < 0
                                                 ? string.Format("{0} · 已过期 {1} 天", CertIssuerName(c2.Issuer), -left)
                                                 : string.Format("{0} · 剩余 {1} 天", CertIssuerName(c2.Issuer), left);
@@ -2399,7 +2719,7 @@ namespace AtkkPingHeroUI
                                 seq, scheme.ToUpperInvariant(), scheme, host, (port == (https ? 443 : 80) ? "" : ":" + port), path, statusText, tcpMs,
                                 https ? string.Format(" | {0} {1}ms", string.IsNullOrEmpty(tlsProto) ? "TLS" : tlsProto, tlsMs) : "", ttfbMs, totalMs,
                                 string.IsNullOrEmpty(sourceIp) ? "" : " | 源IP " + sourceIp, certSuffix);
-                            Emit("line", new Dictionary<string, object> { { "line", line }, { "level", "reply" }, { "category", "ok" }, { "seq", seq }, { "rtt", totalMs }, { "size", null }, { "tooLate", false } });
+                            Emit("line", new Dictionary<string, object> { { "line", line }, { "level", "reply" }, { "category", "ok" }, { "seq", seq }, { "rtt", totalMs }, { "size", null }, { "tooLate", false }, { "certDays", certDaysLeft.HasValue ? (object)certDaysLeft.Value : null }, { "certIssuer", certIssuer } });
                             AddRecord(scheme, seq, host, ip, totalMs, 0, headBytes.Count, null, (uint)code, "ok", statusText);
                         }
                         catch (Exception ex)
@@ -2450,7 +2770,7 @@ namespace AtkkPingHeroUI
             if (proto != "tcp" && proto != "udp") proto = "icmp";
             int port = GetInt(cfg, "port", proto == "tcp" ? 443 : 33434);
             if (port < 1 || port > 65535) port = proto == "tcp" ? 443 : 33434;
-            var alertCfg = GetObj(cfg, "alert");
+            var alertCfg = ResolveAlertConfig(GetObj(cfg, "alert"));
 
             Emit("status", new Dictionary<string, object> { { "status", "running" }, { "logPath", "" } });
             IPAddress target;
@@ -2945,7 +3265,7 @@ namespace AtkkPingHeroUI
             bool forever = GetBool(cfg, "forever", false);
             int rounds = forever ? int.MaxValue : GetInt(cfg, "count", 0);
             if (rounds <= 0 && !forever) rounds = int.MaxValue;
-            var alertCfg = GetObj(cfg, "alert");
+            var alertCfg = ResolveAlertConfig(GetObj(cfg, "alert"));
 
             int n = targets.Count;
             var sent = new int[n];
@@ -3566,7 +3886,7 @@ namespace AtkkPingHeroUI
             var stopOn = GetObj(cfg, "stopOn");
             var stopAfter = GetObj(cfg, "stopAfterSeconds");
             var logSettings = GetObj(cfg, "logSettings");
-            var alertCfg = GetObj(cfg, "alert");
+            var alertCfg = ResolveAlertConfig(GetObj(cfg, "alert"));
             string logMode = GetStr(logSettings, "mode", "small");
             bool recordTooLate = GetBool(logSettings, "recordTooLate", false);
             int overPct = GetInt(logSettings, "overAveragePct", 50);
@@ -4285,6 +4605,12 @@ namespace AtkkPingHeroUI
                 try { File.WriteAllText(outFile, sb.ToString(), new UTF8Encoding(true)); Console.WriteLine("已写入 " + outFile); }
                 catch (Exception ex) { Console.Error.WriteLine("写文件失败: " + ex.Message); return 74; }
             }
+            /* Phase 3 · CLI 退出前等在途告警发送（有界 5 秒，超时只记日志、不改退出码）。
+               现状：CLI 各模式都不触发 MaybeAlert（无 --alert 参数，RunHttp / RunMtr /
+               直跑 ICMP 都不带 alertCfg），所以这一步目前是空操作；一旦以后 CLI 接了
+               告警，这里保证发送先落袋、进程再退出，而不是被 Environment.Exit 截断。 */
+            if (!PingBridge.FlushAlertSends(5000))
+                Console.Error.WriteLine("警告：告警发送未在 5 秒内完成，进程仍将退出。");
             return (sent > 0 && okCount == 0) ? 2 : 0;
         }
 
