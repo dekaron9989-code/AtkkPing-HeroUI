@@ -3,6 +3,7 @@ import { Button, Input, addToast } from '@heroui/react';
 import { Activity, Download, Layers, Play, RotateCcw, SlidersHorizontal, Square, Trash2, WifiOff } from 'lucide-react';
 import { atkk } from './bridge';
 import { Timeline, type TimelinePoint } from './Timeline';
+import { addSnapshot } from './Sessions';
 import { PaneGrip, useSideWidth, useSort, SortTh, sortList, useColumns } from './pane';
 
 const cardCls = 'glass-card rounded-2xl';
@@ -109,6 +110,31 @@ export function MultiPanel() {
   };
   const stop = async () => { await atkk.stop(); setRunning(false); };
 
+  /* Phase 3 · 多目标快照：min 取各目标最小，avg/loss 取各目标均值，sent/recv 求和；
+     每目标只有 min/avg/max/loss，无 P95（记 null，见 note）。 */
+  const saveSnapshot = () => {
+    if (!list.length) { addToast({ title: '暂无可保存的快照', description: '等探测跑出数据后再保存', color: 'warning', timeout: 2200 }); return; }
+    const avgs = list.map((r) => r.avg).filter((v): v is number => typeof v === 'number');
+    const mins = list.map((r) => r.min).filter((v): v is number => typeof v === 'number');
+    const sent = list.reduce((a, r) => a + r.sent, 0);
+    const recv = list.reduce((a, r) => a + r.recv, 0);
+    const loss = list.reduce((a, r) => a + r.loss, 0) / list.length;
+    addSnapshot({
+      id: `s${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
+      savedAt: new Date().toISOString(), target: `${list.length} 个目标（多目标）`, mode: 'multi',
+      min: mins.length ? Math.min(...mins) : null,
+      avg: avgs.length ? avgs.reduce((a, b) => a + b, 0) / avgs.length : null,
+      p95: null, loss, sent, received: recv,
+      extra: [
+        { k: '目标数', v: String(list.length), num: list.length },
+        { k: '最稳', v: summary?.best?.host || '--' },
+        { k: '最差', v: summary?.worst?.host || '--' },
+      ],
+      note: '多目标无 P95（每目标只有 min/avg/max/loss）；avg/loss 为各目标均值',
+    });
+    addToast({ title: '快照已保存', description: `${list.length} 个目标 · 平均丢包 ${loss.toFixed(1)}%`, color: 'success', timeout: 2200 });
+  };
+
   const list = useMemo(() => Object.values(rows), [rows]);
   const sorted = useMemo(() => sortList(list, sort, (r, k) => (r as any)[k]), [list, sort]);
   const summary = useMemo(() => {
@@ -157,6 +183,9 @@ export function MultiPanel() {
             </Button>
             <Button size="md" variant="flat" className="h-9 rounded-lg border border-slate-200 bg-white px-2 text-[12px] text-slate-600" onPress={exportText} isDisabled={!list.length}>
               <Download size={12} /> 导出
+            </Button>
+            <Button size="md" variant="flat" className="h-9 rounded-lg border border-slate-200 bg-white px-2 text-[12px] text-slate-600" onPress={saveSnapshot} isDisabled={!list.length}>
+              保存快照
             </Button>
           </div>
         </div>

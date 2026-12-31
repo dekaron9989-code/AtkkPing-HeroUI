@@ -26,6 +26,8 @@ export type BridgeApi = {
   miniToggle: (show: boolean) => void;
   setMini: (host: string, lossText: string, rttText: string) => void;
   testAlert: () => void;
+  /* 告警通道测试：按通道发一条测试消息，结果由宿主 alertTest 事件带 requestId 回执 */
+  testAlertChannel: (channel: string, alertCfg: any) => Promise<{ ok: boolean; error?: string }>;
   lookupIp: (ip: string) => Promise<any>;
   exportConfig: () => Promise<{ ok: boolean; path?: string; error?: string; canceled?: boolean }>;
   importConfig: () => Promise<{ ok: boolean; path?: string; error?: string; canceled?: boolean }>;
@@ -50,6 +52,7 @@ function createWebView2Bridge(): BridgeApi | null {
   const pendingSession = new Map<string, (r: any) => void>();
   const pendingGeo = new Map<string, (r: any) => void>();
   const pendingMisc = new Map<string, (r: any) => void>();
+  const pendingAlertTest = new Map<string, (r: any) => void>();
 
   /* 事件按帧合并：网段 / 批量模式一轮会产生数百条消息，逐条回调会让每个面板
      各自 setState，一帧内重复渲染多次。攒到下一帧统一派发，交给 React 批量更新。 */
@@ -81,6 +84,10 @@ function createWebView2Bridge(): BridgeApi | null {
     if (data.type === 'sessionFile' && data.requestId) {
       const done = pendingSession.get(data.requestId);
       if (done) { pendingSession.delete(data.requestId); done(data); return; }
+    }
+    if (data.type === 'alertTest' && data.requestId) {
+      const done = pendingAlertTest.get(data.requestId);
+      if (done) { pendingAlertTest.delete(data.requestId); done(data); return; }
     }
     queue.push(data);
     if (!scheduled) { scheduled = true; requestAnimationFrame(flush); }
@@ -155,6 +162,17 @@ function createWebView2Bridge(): BridgeApi | null {
     miniToggle: (show) => { try { sync.MiniToggle(!!show); } catch { } },
     setMini: (host, lossText, rttText) => { try { sync.SetMini(host || '', lossText || '', rttText || ''); } catch { } },
     testAlert: () => { try { sync.TestAlert(); } catch { } },
+    testAlertChannel: (channel, alertCfg) => new Promise((resolve) => {
+      const fn = (sync as any).TestAlertChannelAsync;
+      if (typeof fn !== 'function') { resolve({ ok: false, error: '当前宿主版本不支持告警通道测试，请升级 exe' }); return; }
+      const rid = 'a' + (++seq) + '-' + Date.now().toString(36);
+      pendingAlertTest.set(rid, resolve);
+      try { fn.call(sync, channel || '', JSON.stringify(alertCfg || {}), rid); }
+      catch (err: any) { pendingAlertTest.delete(rid); resolve({ ok: false, error: (err && err.message) || String(err) }); }
+      setTimeout(() => {
+        if (pendingAlertTest.has(rid)) { pendingAlertTest.delete(rid); resolve({ ok: false, error: '测试发送超时，请检查网络或地址' }); }
+      }, 30000);
+    }),
     exportConfig: async () => callAsync('ExportConfigAsync', []),
     importConfig: async () => callAsync('ImportConfigAsync', []),
     downloadUpdate: (url, sha256, assetSize) => new Promise((resolve) => {
@@ -223,6 +241,7 @@ export const atkk: BridgeApi = window.atkk || createWebView2Bridge() || ({
   miniToggle: () => {},
   setMini: () => {},
   testAlert: () => {},
+  testAlertChannel: async () => ({ ok: false, error: '未检测到宿主运行时' }),
   lookupIp: async () => ({ ok: false, error: '未检测到宿主运行时' }),
   exportConfig: async () => ({ ok: false, error: '未检测到宿主运行时' }),
   importConfig: async () => ({ ok: false, error: '未检测到宿主运行时' }),
