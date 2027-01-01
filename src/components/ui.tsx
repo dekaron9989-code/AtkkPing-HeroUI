@@ -45,7 +45,7 @@ export function Chk({ children, checked, onChange, className = '' }: {
   );
 }
 
-export function Rad({ children, value }: { children: React.ReactNode; value: string }) {
+export function Rad({ children, value }: { children: React.ReactNode; value: string; key?: React.Key }) {
   return (
     <Radio value={value} size="sm"
       classNames={{
